@@ -4,6 +4,7 @@
 Categorieën (kies er een of meer):
   --a2a-klein          door een ander proces gespawnde sessies (a2a, acp) met weinig berichten
   --ouder-dan-vandaag  alles zonder activiteit van vandaag
+  --ouder-dan-uren N   alles zonder activiteit in de laatste N uren (b.v. 12)
   --ids <id> [...]     precieze sessies
 
 Zonder --yes is het een proefrun. Sessies met een lopende beurt worden altijd
@@ -39,11 +40,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--a2a-klein", action="store_true")
     ap.add_argument("--ouder-dan-vandaag", action="store_true")
+    ap.add_argument("--ouder-dan-uren", type=float, metavar="N")
     ap.add_argument("--ids", nargs="*", default=[])
     ap.add_argument("--yes", action="store_true", help="doorvoeren; zonder dit alleen tonen")
     args = ap.parse_args()
-    if not (args.a2a_klein or args.ouder_dan_vandaag or args.ids):
-        sys.exit("kies een categorie: --a2a-klein, --ouder-dan-vandaag of --ids")
+    if not (args.a2a_klein or args.ouder_dan_vandaag or args.ouder_dan_uren or args.ids):
+        sys.exit("kies een categorie: --a2a-klein, --ouder-dan-vandaag, --ouder-dan-uren N of --ids")
 
     c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
@@ -60,7 +62,8 @@ def main():
         ref = float(r["last_activity_at"] or r["started_at"] or 0)
         raak = (r["id"] in ids
                 or (args.a2a_klein and r["source"] in ("a2a", "acp") and (r["message_count"] or 0) <= KLEIN)
-                or (args.ouder_dan_vandaag and ref < vandaag))
+                or (args.ouder_dan_vandaag and ref < vandaag)
+                or (args.ouder_dan_uren is not None and ref < (nu - dt.timedelta(hours=args.ouder_dan_uren)).timestamp()))
         if not raak:
             continue
         if r["id"] in lopend:

@@ -80,6 +80,13 @@ class OpruimenSkillTest(unittest.TestCase):
         # The product default stays allowed, a hardcoded absolute path does not.
         self.assertNotRegex(batch, r'"~/KennisBank/state\.db"')
 
+    def test_archive_script_can_filter_by_age_and_defaults_to_a_live_model(self):
+        """The age filter is the normal entry point; a 404 model is a silent no-op."""
+        script = (SCRIPTS_DIR / "archiveer_hermes_sessies.py").read_text(encoding="utf-8")
+        self.assertIn('"--ouder-dan-uren"', script)
+        batch = (SCRIPTS_DIR / "sessielog-batch.py").read_text(encoding="utf-8")
+        self.assertNotIn('SESSIELOG_MODEL", "stealth/space-bunny-alpha"', batch)
+
     def test_transcript_scan_is_optional(self):
         """Claude Code is optional, so the docstring has to say so."""
         doc = (SCRIPTS_DIR / "scan_transcripten.py").read_text(encoding="utf-8")
