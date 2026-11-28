@@ -34,7 +34,7 @@ DB = os.path.join(HERMES_HOME, "state.db")
 STATE = os.path.join(HERMES_HOME, "cache/scratch/sessielog-batch-state.json")
 
 ROUTE = os.environ.get("SESSIELOG_ROUTE", "openrouter")      # openrouter | ccr
-MODEL = os.environ.get("SESSIELOG_MODEL", "stealth/space-bunny-alpha")
+MODEL = os.environ.get("SESSIELOG_MODEL", "z-ai/glm-5.3-flash")  # space-bunny-alpha is 404 sinds okt 2026
 OPENROUTER = "https://openrouter.ai/api/v1/chat/completions"
 CCR = "http://127.0.0.1:3456/v1/messages"
 CCR_MODEL = "openrouter,z-ai/glm-5.3-flash"
@@ -51,6 +51,8 @@ DIGEST_LIMIET = 60000
 HERMES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEVOELIG_BESTAND = os.path.join(HERMES_DIR, "gevoelig-paden.txt")
 
+# Alleen patronen die voor iedereen gelden. Machine- of projectspecifieke paden
+# horen in gevoelig-paden.txt naast dit script; die voegt toe en haalt niets weg.
 GEVOELIG_DEFAULT = [
     "01-raw/interview",
     "interviewtranscript",
@@ -475,7 +477,11 @@ def schrijf_log(s, tekst):
     datum = dt.datetime.fromtimestamp(s["start"]).strftime("%Y-%m-%d")
     pad = os.path.join(logdir(), f"raw-sessie-{datum}-{slug}.md")
     if os.path.exists(pad):
-        pad = os.path.join(logdir(), f"raw-sessie-{datum}-{slug}-{s['id'][:6]}.md")
+        # Suffix met de VOLLEDIGE id: een kort voorstuk is niet uniek. Zes
+        # subagentsessies uit dezelfde batch delen b.v. "20261109_103715", en
+        # elke lokale sessie deelt "local-". Dan schrijft de tweede botsing
+        # gewoon over de eerste heen en meldt de state toch "gelogd".
+        pad = os.path.join(logdir(), f"raw-sessie-{datum}-{slug}-{s['id']}.md")
     with open(pad, "w", encoding="utf-8") as fh:
         fh.write(tekst.rstrip() + "\n")
     return os.path.basename(pad)

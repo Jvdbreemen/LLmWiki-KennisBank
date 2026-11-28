@@ -50,7 +50,8 @@ veld `cliSessionId`. De CCD-id (`local_<uuid>`) is NIET de CLI-id.
    (max ~60k tekens) en stuur dat met het template uit
    `$VAULT/04-templates/tpl-sessie-log.md` in één request naar OpenRouter
    (`https://openrouter.ai/api/v1/chat/completions`, model
-   `stealth/space-bunny-alpha`, reasoning aan); CCR is de reserve
+   `z-ai/glm-5.3-flash`, reasoning aan; `stealth/space-bunny-alpha` geeft sinds
+   okt 2026 HTTP 404); CCR is de reserve
    (`SESSIELOG_ROUTE=ccr`, `http://127.0.0.1:3456/v1/messages`, model
    `openrouter,z-ai/glm-5.3-flash`), geen hoofdroute. Schrijf het resultaat naar
    `$VAULT/01-raw/sessies/raw-sessie-<sessiedatum>-<slug>.md`.

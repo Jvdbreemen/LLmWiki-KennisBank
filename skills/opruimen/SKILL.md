@@ -55,25 +55,37 @@ Archiveer, verwijder nooit:
 ```bash
 python3 scripts/archiveer_hermes_sessies.py --a2a-klein
 python3 scripts/archiveer_hermes_sessies.py --ouder-dan-vandaag
+python3 scripts/archiveer_hermes_sessies.py --ouder-dan-uren 12
 python3 scripts/archiveer_hermes_sessies.py --ids <id> <id> --yes
 ```
+
+`--ouder-dan-uren N` selecteert alles zonder activiteit in de laatste N uur.
 
 Na een Hermes-update kan de script-herstart misgaan: het script herstart zichzelf
 alleen als de systeempython ouder is dan 3.10, maar een nieuwere systeempython
 zonder `yaml` strooit ook. Roept het script dan direct aan met
 `$HERMES_HOME/hermes-agent/venv/bin/python3`.
 
-Zonder `--yes` is het een proefrun. De archiveerstap is dezelfde functie als de
-archiveerknop in de app: `SessionDB.set_session_archived` (soft-hide, berichten
-blijven staan). Terugzetten kan met dezelfde aanroep en `False`. Het script start zich
-zo nodig zelf opnieuw met de venv-python van de installatie; een systeempython van
-3.9 is te oud voor `hermes_state`.
+Zonder `--yes` is het een proefrun: dezelfde selectie, niets gewijzigd. Die proefrun
+werkt ook op recente Hermes-versies, maar de archiveerstap zelf niet: `SessionDB` heeft
+geen `set_session_archived` meer. Archiveer daarom met de CLI:
+
+```bash
+hermes sessions archive --older-than 12h --include-open --dry-run
+hermes sessions archive --older-than 12h --include-open --yes
+```
+
+Dat is soft-hide: niets wordt verwijderd. `--include-open` is nodig omdat de CLI anders
+alleen sessies met een `ended_at` pakt, en een nooit afgesloten sessie heeft die niet.
+De CLI schrijft geen terugzetlijst en kent geen `unarchive`; bewaar de ids zelf (uit de
+`--dry-run`) als je wilt kunnen terugzetten. Terugzetten gaat daarna via de
+archiefweergave in de app of met `archived=0` in `state.db`.
 
 Wat je moet weten voordat je filters intikt:
 
-- **`hermes sessions archive` raakt open gateway-sessies niet.** Die selector is
-  vastgezet op `ended_at IS NOT NULL`, en a2a/acp-sessies sluiten nooit. `--source a2a`
-  meldt dus "No sessions match" terwijl er 30 rijen staan. Gebruik het script.
+- **`hermes sessions archive` pakt zonder `--include-open` geen open sessies.** Die
+  selector is vastgezet op `ended_at IS NOT NULL`, en a2a/acp-sessies sluiten nooit.
+  `--source a2a` meldt dus "No sessions match" terwijl er 30 rijen staan.
 - **Nooit een sessie met een lopende beurt.** Die staat in `session_turn_leases`
   (`expires_at > nu`). Het script slaat ze automatisch over en zegt welke.
 - **Nooit een sessie met activiteit van vandaag**, tenzij de gebruiker letterlijk
@@ -170,7 +182,7 @@ productdefault als laatste.
 | `HERMES_HOME` | `~/.hermes` | Hermes-store (`$HERMES_HOME/state.db`), scratch-state en venv |
 | `CC_PROJECTS` | `~/.claude/projects` | Claude Code-transcripten; bestaat alleen bij een levende Claude Code |
 | `SESSIELOG_ROUTE` | `openrouter` | `openrouter` of `ccr` |
-| `SESSIELOG_MODEL` | `stealth/space-bunny-alpha` | cloudmodel op de hoofdroute |
+| `SESSIELOG_MODEL` | `z-ai/glm-5.3-flash` | cloudmodel op de hoofdroute; `stealth/space-bunny-alpha` geeft sinds okt 2026 HTTP 404 |
 | `SESSIELOG_MAX_TOKENS` | `16000` | zie denkbudget hieronder |
 | `SESSIELOG_LOKAAL_MODEL` | `qwen3.8:27b-mlx` | lokaal model in de gevoeligheidsroute |
 | `SESSIELOG_LOKAAL_CTX` | `16384` | contextvenster van de lokale route |
