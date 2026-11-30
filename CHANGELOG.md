@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A faster memory sweep: one corpus load per process, exact neighbour search in one matrix product, maintenance once per run.**
+  The sweep loaded the whole memory corpus twice per call and compared every candidate with a pure-Python
+  cosine loop, and the end-of-call maintenance asked the vector index for the neighbours of every memory one by
+  one. On a vault of about 9,700 memories that cost roughly 3 minutes at the start of every call, about 22 s per
+  candidate and about 45 minutes in the neighbour pass. Now `scripts/_corpus.py` builds a numpy corpus once per
+  process (vectors straight from the index's own tables, with a derived sidecar file for the memories the index does
+  not hold, so they are no longer re-embedded on every call), candidates are matched with one matrix product
+  (about 7 ms per candidate), and `neighbour_map` returns the same pair set in about 3 seconds (identical pair sets
+  and cosines within 1e-6 on all items; the old code kept as the fallback when numpy or the index is unavailable,
+  `KB_CORPUS=0` switches the new path off). `KB_SWEEP_SKIP_MAINTENANCE=1` makes a call process candidates only and
+  `memory-sweep.py --maintenance-only` runs the dedupe, supersede and cluster passes once at the end of a run.
+  `supersede_pass` remembers the judge's "no" answers in a derived file keyed by both bodies and the prompt and
+  model version, so the same pairs are not judged again on every run (`KB_JUDGE_CACHE=0` disables it).
+
 - **OMP (oh-my-pi) as a setup target.** `setup.sh --agents omp` registers the
   `kennisbank` MCP server in `~/.omp/agent/mcp.json` as a key-scoped merge that
   keeps every other server, writes the KennisBank instructions as an

@@ -127,6 +127,9 @@ def similar_existing(vec, items: list, threshold: float = RECONCILE_THRESHOLD,
     ``items`` is de shape van _maintenance.current_items: dicts met minstens
     ``vec``; items zonder vector tellen niet mee.
     """
+    fast = getattr(items, "similar", None)
+    if fast is not None:  # _corpus.PoolView: one matrix product instead of a Python loop
+        return fast(vec, threshold, k)
     scored = []
     for it in items:
         v = it.get("vec")
