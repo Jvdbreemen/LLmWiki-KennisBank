@@ -22,6 +22,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 import _embeddings as emb  # noqa: E402
 
 DIM = 32
+try:
+    import numpy  # noqa: F401
+    HAVE_NUMPY = True
+except Exception:  # numpy is optional for the product; these tests exercise its fast path
+    HAVE_NUMPY = False
+
 
 
 def _noise(seed_text: str):
@@ -94,6 +100,7 @@ class _VaultCase(unittest.TestCase):
                      valid_until=vu, volatility=rnd.choice(["state", "event"]))
 
 
+@unittest.skipUnless(HAVE_NUMPY, "numpy is not installed: the numpy corpus path is not exercised")
 class DecisionEquivalenceTest(_VaultCase):
     def _candidates(self):
         import random
@@ -155,6 +162,7 @@ class DecisionEquivalenceTest(_VaultCase):
         self.assertGreater(npairs, 10)
 
 
+@unittest.skipUnless(HAVE_NUMPY, "numpy is not installed: the numpy corpus path is not exercised")
 class CorpusBehaviourTest(_VaultCase):
     def test_a_memory_written_in_the_run_is_seen_by_the_next_candidate(self):
         self.populate(10)
