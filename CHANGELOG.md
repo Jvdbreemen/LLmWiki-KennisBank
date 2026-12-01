@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scripts/wiki-distill.py`: the wiki step of `/destilleer` without a session driving it.**
+  A stripped transcript goes through one extraction call (the model `_llm.generate()` resolves from the `KB_LLM_*`
+  settings, local first), then per candidate `find-similar.py` decides: a new article from the template, or an
+  append-only extension of the existing one (new key points under `## Aanvullingen (<date>)`; every old line must
+  still be there in the same order, checked in code, so a model that rewrites an article is refused; `safe-edit.py`
+  is not used because it refuses in a vault with any unrelated dirty file). Provenance is written as
+  `[[raw-sessie-...]]`, `kb-normalize.py` runs on every touched article, and `kb-lint.py --json` is fail-closed: an
+  article with missing or dangling provenance, or a lint that cannot be read, is reverted. The import stub gets its
+  summary, and only the transcripts that went through are marked in `.distilled`. `--pending --minutes N` or
+  `--deadline HH:MM` for a nightly job, `--dry-run` writes nothing. Child processes get a closed stdin, because
+  `distill-notify.py` reads stdin first and hung a nightly run for 60 s on an inherited one. Tests:
+  `tests/test_wiki_distill.py` (15), red on the removed stdin fix and on the removed append-only guard.
+
 - **A faster memory sweep: one corpus load per process, exact neighbour search in one matrix product, maintenance once per run.**
   The sweep loaded the whole memory corpus twice per call and compared every candidate with a pure-Python
   cosine loop, and the end-of-call maintenance asked the vector index for the neighbours of every memory one by
