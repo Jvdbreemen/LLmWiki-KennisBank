@@ -74,15 +74,9 @@ Antwoord JSON: {{"new": ["exact de tekst van de punten die nieuw zijn"]}}. Is er
 
 # ---------------------------------------------------------------- LLM
 def json_from(text):
-    if not text:
-        return None
-    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-    for cand in (t, t[t.find("{"): t.rfind("}") + 1] if "{" in t else ""):
-        try:
-            return json.loads(cand)
-        except Exception:  # noqa: BLE001
-            continue
-    return None
+    """The first complete JSON object in the model answer (fences and prose around it tolerated), or None."""
+    import _llmjson
+    return _llmjson.first_object(text) if text else None
 
 
 def llm_json(prompt, system=SYSTEM, timeout=LLM_TIMEOUT):
