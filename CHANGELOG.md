@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scripts/nightly-dream.py`: one unattended nightly pass, local model first, on time.**
+  Runs `import-cc-history.py`, then `memory-sweep.py` (`KB_SWEEP_SKIP_MAINTENANCE=1` per call), then
+  `memory-sweep.py --maintenance-only` ONCE, then `wiki-distill.py --pending`. Every phase tries the local model first
+  (`KB_LLM_PROVIDERS=ollama`); only what the local pass did not finish goes to a cloud pass, and only when one is
+  configured (`--cloud-provider openrouter --cloud-model M`, key from the environment variable). With a cloud configured
+  the last `--cloud-minutes` of a phase window are reserved for it, so a slow local model cannot eat the night; every
+  phase ends at `--deadline HH:MM` and nothing is started after it. One run at a time (pid lock), child processes get a
+  closed stdin, the result goes to `.claude/nightly-dream-last.json`, and `--notify-cmd` runs a command with the
+  summary on stdin. Exit 0 done, 2 partial, 3 already running. Tests: `tests/test_nightly_dream.py` (12), and each
+  rule was broken on purpose to see a test go red (8 of 8).
+
 - **`scripts/wiki-distill.py`: the wiki step of `/destilleer` without a session driving it.**
   A stripped transcript goes through one extraction call (the model `_llm.generate()` resolves from the `KB_LLM_*`
   settings, local first), then per candidate `find-similar.py` decides: a new article from the template, or an
