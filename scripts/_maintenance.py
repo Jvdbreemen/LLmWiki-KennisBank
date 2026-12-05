@@ -232,6 +232,14 @@ def current_items(get_cached_fn=None, statuses=("current",)) -> list:
                   de write-time reconcile gebruikt ("current", "unverified")).
     """
     import _memory
+    if get_cached_fn is None:
+        # One numpy corpus per process (_corpus); sync() re-reads only files
+        # that changed since it was loaded, so the end-of-run passes still see
+        # the statuses they just wrote. None = numpy missing/off: old path below.
+        import _corpus
+        corpus = _corpus.shared(sync=True)
+        if corpus is not None:
+            return corpus.items(statuses)
     gc = get_cached_fn or (lambda p, cache, recompute=True: emb.get_cached(p, cache))
     cache = emb.load_cache()
     # De index is de goedkope bron voor precies deze vectoren. Zonder deze stap
@@ -297,6 +305,45 @@ def current_items(get_cached_fn=None, statuses=("current",)) -> list:
     return out
 
 
+def _neighbours_numpy(items: list, threshold: float, block: int = 1024):
+    """Same map as the brute-force path, from blocked matrix products.
+
+    One float32 product per block of rows over the unit-normalised item
+    vectors; each pair is computed once (upper triangle) and written in both
+    directions, so the map is symmetric. Returns None when numpy is missing,
+    off (KB_CORPUS=0), or the vectors do not share one length: the caller then
+    keeps the index / brute-force path.
+    """
+    try:
+        import _corpus
+        if not _corpus.enabled() or not items:
+            return None
+        np = _corpus.np
+        Q = np.asarray([it["vec"] for it in items], dtype=np.float32)
+        if Q.ndim != 2:
+            return None
+        norms = np.linalg.norm(Q, axis=1, keepdims=True)
+        Q = np.divide(Q, norms, out=np.zeros_like(Q), where=norms > 0)
+        paths = [it["path"] for it in items]
+        n = len(paths)
+        out = {p: [] for p in paths}
+        with Progress(n, f"neighbours above {threshold} (numpy)") as p:
+            for i0 in range(0, n, block):
+                S = Q[i0:i0 + block] @ Q.T
+                rows, cols = np.nonzero(S > threshold)
+                keep = cols > rows + i0
+                for r, c, v in zip((rows[keep] + i0).tolist(), cols[keep].tolist(),
+                                   S[rows[keep], cols[keep]].tolist()):
+                    out[paths[r]].append((paths[c], v))
+                    out[paths[c]].append((paths[r], v))
+                p.step(min(block, n - i0))
+        for buren in out.values():
+            buren.sort(key=lambda t: t[1], reverse=True)
+        return out
+    except Exception:
+        return None
+
+
 def neighbour_map(items: list, threshold: float) -> dict:
     """{path -> [(other_path, cos), ...]} for every pair with cos > threshold.
 
@@ -316,6 +363,11 @@ def neighbour_map(items: list, threshold: float) -> dict:
     # de levende vault scheelt dat 15m26s tegen enkele seconden (TASK-154). Hij
     # geeft None zodra hij de vraag niet betrouwbaar kan beantwoorden, en dan
     # blijft de brute weg hieronder staan -- die is traag maar altijd juist.
+    fast = _neighbours_numpy(items, threshold)
+    if fast is not None:
+        return fast
+    if items and not isinstance(items[0].get("vec"), list):
+        items = [dict(it, vec=[float(x) for x in it["vec"]]) for it in items]
     from_index = _neighbours_from_index(items, threshold)
     if from_index is not None:
         return from_index
@@ -421,13 +473,21 @@ SUPERSEDE_SYSTEM = (
 )
 
 
+#: True when the last judge_supersede call got a parsable yes/no. A dead or
+#: garbled model also returns False; only a real answer may be remembered.
+_last_answered = False
+
+
 def judge_supersede(new_text: str, old_text: str) -> bool:
+    global _last_answered
     import _llm
+    _last_answered = False
     raw = _llm.generate(f"NIEUWER:\n{new_text}\n\nOUDER:\n{old_text}\n\nOordeel (JSON):",
                         system=SUPERSEDE_SYSTEM)
     if not raw:
         return False
     obj = _llmjson.first_object(raw) or {}
+    _last_answered = isinstance(obj.get("supersede"), bool)
     return obj.get("supersede") is True
 
 
@@ -578,9 +638,51 @@ def exact_duplicate_pass(dry_run: bool = False) -> int:
 SUPERSEDE_THRESHOLD = 0.75
 
 
+#: Derived file: pairs the judge answered "no" to. Safe to delete.
+VERDICT_FILE = "judge-verdicts.json"
+
+
+def _judge_identity() -> str:
+    """Prompt version plus the active model: a new prompt or model judges again."""
+    try:
+        import _llm
+        prov = _llm.providers()[0] if _llm.providers() else ""
+        model = _llm.model_for(prov) if prov else ""
+    except Exception:
+        prov = model = ""
+    return f"p{SUPERSEDE_PROMPT_VERSION}:{prov}/{model}"
+
+
+def _pair_key(newer: dict, older: dict, identity: str) -> str:
+    h = lambda it: emb.bytes_hash((it.get("body") or "").encode("utf-8"))  # noqa: E731
+    return f"{identity}|{h(newer)}|{h(older)}"
+
+
+def _load_no_verdicts() -> set:
+    import json
+    try:
+        data = json.loads((vault_root() / ".claude" / VERDICT_FILE).read_text(encoding="utf-8"))
+        return set(data.get("no", []))
+    except Exception:
+        return set()
+
+
+def _save_no_verdicts(keys: set) -> None:
+    import json
+    try:
+        dst = vault_root() / ".claude" / VERDICT_FILE
+        tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"no": sorted(keys)}), encoding="utf-8")
+        os.replace(tmp, dst)
+    except Exception:
+        pass
+
+
 def supersede_pass(threshold: float = SUPERSEDE_THRESHOLD, judge_fn=None,
                    get_cached_fn=None, items=None, neighbours=None) -> int:
     import _memory
+    # Only the real judge is cached; an injected judge_fn is always asked.
+    cache_no = judge_fn is None and os.environ.get("KB_JUDGE_CACHE", "1") != "0"
     judge_fn = judge_fn or judge_supersede
     # items mag een gedeelde snapshot zijn (TASK-191): drie passes laadden elk
     # het volledige corpus (~1600 file-reads per pass). De snapshot wordt aan
@@ -590,7 +692,15 @@ def supersede_pass(threshold: float = SUPERSEDE_THRESHOLD, judge_fn=None,
         items = current_items(get_cached_fn=get_cached_fn)
     done = 0
     superseded_paths = set()
-    for a, b, _sim in similar_pairs(items, threshold, neighbours=neighbours):
+    pairs = similar_pairs(items, threshold, neighbours=neighbours)
+    # De judge-aanroepen zijn nu het grootste deel van de staart. Een regel per
+    # paar houdt de uitvoer in beweging voor een watchdog die op stilte let.
+    known_no = _load_no_verdicts() if cache_no else set()
+    new_no = set()
+    identity = _judge_identity() if cache_no else ""
+    prog = Progress(len(pairs), "supersede: paren aan de judge")
+    for a, b, _sim in pairs:
+        prog.step()
         # Bepaal nieuwer/ouder op EVENT-tijd (valid_from, fallback created;
         # tie-break op created). Ordenen op created alleen zou een laat
         # gecaptured OUD feit als 'nieuwer' aanmerken en het echt nieuwere
@@ -608,7 +718,13 @@ def supersede_pass(threshold: float = SUPERSEDE_THRESHOLD, judge_fn=None,
         # keer goed moet hebben.
         if "event" in (newer.get("volatility"), older.get("volatility")):
             continue
-        if judge_fn(newer["body"], older["body"]):
+        key = _pair_key(newer, older, identity) if cache_no else ""
+        if key in known_no:
+            continue  # the same two texts, the same prompt and model: answered "no" before
+        verdict = judge_fn(newer["body"], older["body"])
+        if cache_no and not verdict and _last_answered:
+            new_no.add(key)
+        if verdict:
             # Bi-temporele sluiting: het oude feit gold tot het nieuwe inging.
             until = newer.get("valid_from") or newer.get("created") or ""
             if _memory.set_status(older["path"], "superseded",
@@ -618,6 +734,9 @@ def supersede_pass(threshold: float = SUPERSEDE_THRESHOLD, judge_fn=None,
                                           "en de judge zei dat het nieuwe het oude vervangt")):
                 superseded_paths.add(older["path"])
                 done += 1
+    prog.close()
+    if new_no:
+        _save_no_verdicts(known_no | new_no)
     if superseded_paths:
         items[:] = [it for it in items if it["path"] not in superseded_paths]
     return done

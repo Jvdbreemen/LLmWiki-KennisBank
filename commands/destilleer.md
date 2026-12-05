@@ -42,6 +42,14 @@ wiki-kandidaten, schrijf of werk artikelen in `$VAULT/02-wiki/` bij, en draai de
 dagelijkse graphify-batch en semantische tiling zoals `/wiki` voorschrijft.
 Verwerk alleen de nieuw geimporteerde set; her-compileer geen oude artikelen.
 
+### Onbemand (nachtelijke taak)
+Zonder sessie die de compilatie aanstuurt kan stap 3 draaien als script: `python3 "$VAULT/.claude/scripts/wiki-distill.py" --pending --minutes 60`
+(of `--deadline HH:MM`; `--dry-run` schrijft niets). Het kiest het model via `_llm.generate()` (de `KB_LLM_*`-instellingen, lokaal eerst),
+vult bestaande artikelen alleen aan (append-only), draait `kb-normalize` en `kb-lint` (fail-closed: wat de lint afkeurt wordt teruggedraaid)
+en markeert alleen de verwerkte transcripts in `.distilled`. Stap 4 hoeft dan niet apart.
+
+Voor de hele nachtelijke ronde (importeren, sweep, onderhoud een keer, wiki, lokaal model eerst, cloud alleen voor wat overblijft, op tijd stoppen): `python3 "$VAULT/.claude/scripts/nightly-dream.py" --deadline 05:20 --cloud-provider openrouter --cloud-model <model>`.
+
 ### Grote of vele transcripts: strip + subagent-fan-out
 Transcripts kunnen enorm zijn (waargenomen tot ~12 MB / miljoenen tokens) en
 passen dan niet in de context. Trek ze niet heel de hoofdcontext in. Strip elk
