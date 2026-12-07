@@ -42,6 +42,14 @@ wiki-kandidaten, schrijf of werk artikelen in `$VAULT/02-wiki/` bij, en draai de
 dagelijkse graphify-batch en semantische tiling zoals `/wiki` voorschrijft.
 Verwerk alleen de nieuw geimporteerde set; her-compileer geen oude artikelen.
 
+### Onbemand (nachtelijke taak)
+Zonder sessie die de compilatie aanstuurt kan stap 3 draaien als script: `python3 "$VAULT/.claude/scripts/wiki-distill.py" --pending --minutes 60`
+(of `--deadline HH:MM`; `--dry-run` schrijft niets). Het kiest het model via `_llm.generate()` (de `KB_LLM_*`-instellingen, lokaal eerst),
+vult bestaande artikelen alleen aan (append-only), draait `kb-normalize` en `kb-lint` (fail-closed: wat de lint afkeurt wordt teruggedraaid)
+en markeert alleen de verwerkte transcripts in `.distilled`. Stap 4 hoeft dan niet apart.
+
+Voor de hele nachtelijke ronde (importeren, sweep, onderhoud een keer, wiki, lokaal model eerst, cloud alleen voor wat overblijft, op tijd stoppen): `python3 "$VAULT/.claude/scripts/nightly-dream.py" --deadline 05:20 --cloud-provider openrouter --cloud-model <model>`.
+
 ### Grote of vele transcripts: strip + subagent-fan-out
 Transcripts kunnen enorm zijn (waargenomen tot ~12 MB / miljoenen tokens) en
 passen dan niet in de context. Trek ze niet heel de hoofdcontext in. Strip elk
@@ -79,7 +87,9 @@ uit en controleer dat met `_settings.py get distill_cloud_map`.
 De toestemming geldt voor precies de set uit de dry-run. Leg die set daarom vast
 met `--write-stems` en geef hem met `--stems-file` aan elke cloud-call; nooit
 `--pending` na de dry-run, want een transcript dat intussen binnenkwam zou dan
-zonder toestemming meegaan. Wil je de set uitbreiden, vraag dan opnieuw.
+zonder toestemming meegaan. De snapshot legt per transcript ook de hash van de
+geredigeerde tekst vast. Voor gewijzigde of extra inhoud is een nieuwe dry-run
+en toestemming nodig.
 ```bash
 SNAP="$VAULT/.claude/distill-map/_approved-stems.txt"
 python3 "$VAULT/.claude/scripts/distill-map.py" --pending --dry-run --write-stems "$SNAP"
@@ -89,7 +99,7 @@ python3 "$VAULT/.claude/scripts/distill-map.py" --stems-file "$SNAP" --limit 10 
 python3 "$VAULT/.claude/scripts/distill-map.py" --stems-file "$SNAP"             # rest; hervat zelf
 python3 "$VAULT/.claude/scripts/_settings.py" set distill_cloud_map false
 ```
-Exitcode 1 = minstens een stem faalde (staat in `_errors.jsonl`, krijgt geen
+Exitcode 1 = minstens een stem faalde (staat in `_errors.jsonl`, krijgt geen actuele
 output en wordt bij de volgende run opnieuw geprobeerd). Reduce daarna in
 batches per project vanuit `_digest.md`: kruis elke kandidaat tegen de bestaande
 wiki, schrijf of werk artikelen bij. Een stem levert vaak kandidaten voor

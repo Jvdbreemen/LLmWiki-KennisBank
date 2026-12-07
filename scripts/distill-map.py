@@ -69,13 +69,15 @@ REDACTED = "***"
 _SECRET_RE = re.compile(
     r"(?is)(-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
     r"|bearer\s+[A-Za-z0-9._\-]{8,}"
-    # A labelled secret loses its WHOLE value: a quoted value up to its closing
-    # quote (spaces and escaped quotes included, so a passphrase cannot leak
-    # word by word), otherwise up to whitespace or a separator. No minimum
-    # length: a short labelled password is still a password. The optional quote
-    # after the key name catches JSON keys such as {"api_key": "..."}.
-    r"|[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization)[\w-]*[\"']?\s*[=:]\s*"
-    r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic)\s+)?[^\s,;}\"']+)"
+    r"|(?<![\w-])authorization[\"']?[ \t]*[=:][ \t]*"
+    r"(?:bearer|basic)[ \t]+[A-Za-z0-9._+/=~-]+"
+    # Match labelled keys only at identifier boundaries. Redact an unquoted
+    # value to the end of its line, including passphrases with spaces.
+    r"|(?<![\w-])(?=[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization))"
+    r"[\w-]+[\"']?[ \t]*[=:][ \t]*"
+    r"(?:\"(?:[^\"\\\r\n]|\\[^\r\n])*\"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"
+    r"[^\r\n]*)"
+    r"|(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@?#<>\"']+@"
     r"|gh[posru]_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|sk-[A-Za-z0-9_\-]{16,}"
@@ -284,9 +286,13 @@ def _append_ledger(ledger: Path, usages: list) -> None:
     if not usages:
         return
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("a", encoding="utf-8") as f:
+    with ledger.open("a+b") as f:
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
         for u in usages:
-            f.write(json.dumps(u) + "\n")
+            f.write((json.dumps(u) + "\n").encode("utf-8"))
         f.flush()
         os.fsync(f.fileno())
 
@@ -313,14 +319,37 @@ def _read_json(path: Path):
         return None
 
 
-def map_stem(stem: str, vault: Path, out_dir: Path, *, model: str, key: str,
-             chunk_chars: int, timeout: float, max_tokens: int, dry_run: bool) -> dict:
+def _source_text(vault: Path, stem: str) -> str:
     src = vault / "01-raw" / "transcripts" / f"{stem}.jsonl"
-    if not src.exists():
-        return {"stem": stem, "status": "error", "error": f"missing {src}"}
-    text = redact(strip_to_text(src))
+    if not src.is_file():
+        raise FileNotFoundError(f"missing {src}")
+    return redact(strip_to_text(src))
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _is_current(record, fingerprint: str) -> bool:
+    return (isinstance(record, dict) and record.get("status") in {"ok", "empty"}
+            and isinstance(record.get("candidates"), list)
+            and record.get("source_sha256") == fingerprint)
+
+
+def map_stem(stem: str, vault: Path, out_dir: Path, *, model: str, key: str,
+             chunk_chars: int, timeout: float, max_tokens: int, dry_run: bool,
+             expected_hash: str | None = None) -> dict:
+    try:
+        text = _source_text(vault, stem)
+    except OSError as exc:
+        return {"stem": stem, "status": "error", "error": str(exc)}
+    fingerprint = _fingerprint(text)
+    if expected_hash is not None and fingerprint != expected_hash:
+        return {"stem": stem, "status": "error",
+                "error": "transcript changed; run a new preview and approve it"}
     parts = chunk(text, chunk_chars)
-    base = {"stem": stem, "model": model, "chars_in": len(text), "chunks": len(parts)}
+    base = {"stem": stem, "model": model, "chars_in": len(text), "chunks": len(parts),
+            "source_sha256": fingerprint}
     if dry_run:
         return {**base, "status": "dry-run", "usage_this_run": _sum_usage([])}
     if not parts:
@@ -380,16 +409,20 @@ def load_pending(vault: Path) -> list[str]:
     return mod.pending(vault)
 
 
-def write_digest(out_dir: Path) -> Path:
+def write_digest(out_dir: Path, vault: Path) -> Path:
     """Group all stored candidates by project into one compact markdown file."""
     by_proj: dict[str, list[str]] = {}
     for f in sorted(out_dir.glob("*.json")):
         if f.name.startswith("_"):  # side files (_triage.json, ...), not stem outputs
             continue
         rec = _read_json(f)
-        if not isinstance(rec, dict):
+        try:
+            fingerprint = _fingerprint(_source_text(vault, f.stem))
+        except OSError:
             continue
-        for c in rec.get("candidates") or []:
+        if not _is_current(rec, fingerprint):
+            continue
+        for c in rec["candidates"]:
             proj = str(c.get("project") or "onbekend").strip() or "onbekend"
             by_proj.setdefault(proj, []).append(
                 f"- [{rec['stem']}] **{c.get('title')}** ({c.get('type')}, "
@@ -441,7 +474,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("stems", nargs="*")
     ap.add_argument("--pending", action="store_true", help="all transcripts not yet watermarked")
-    ap.add_argument("--stems-file", help="read the stems from this file (one per line)")
+    ap.add_argument("--stems-file", help="read a preview snapshot made with --write-stems")
     ap.add_argument("--write-stems", help="write the selected stems to this file, so the "
                     "user-approved dry-run set is exactly what the cloud calls send")
     ap.add_argument("--limit", type=int, default=0)
@@ -462,29 +495,48 @@ def main(argv=None) -> int:
     vault = vault_root()
     out_dir = Path(args.out) if args.out else vault / ".claude" / "distill-map"
     if args.digest:
-        print(f"digest: {write_digest(out_dir)}")
+        print(f"digest: {write_digest(out_dir, vault)}")
         return 0
 
     if args.pending and not args.dry_run:
         print("distill-map: --pending only previews (use --dry-run --write-stems FILE); "
               "a cloud run takes the approved --stems-file or explicit stems", file=sys.stderr)
         return 2
+    if args.write_stems and not args.dry_run:
+        ap.error("--write-stems requires --dry-run")
+    approved = {}
     if args.stems_file:
-        stems = [s.strip() for s in Path(args.stems_file).read_text(encoding="utf-8")
-                 .splitlines() if s.strip()]
+        try:
+            for line in Path(args.stems_file).read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                stem, fingerprint = line.split("\t")
+                if not stem or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+                    raise ValueError("invalid stem or SHA-256")
+                if approved.setdefault(stem, fingerprint) != fingerprint:
+                    raise ValueError(f"conflicting hashes for {stem}")
+        except (OSError, ValueError) as exc:
+            print(f"distill-map: invalid snapshot ({exc}); run a new preview", file=sys.stderr)
+            return 2
+        stems = list(approved)
     else:
-        stems = list(args.stems) or (load_pending(vault) if args.pending else [])
+        stems = list(dict.fromkeys(args.stems or (load_pending(vault) if args.pending else [])))
     if not stems:
         print("nothing to map (give stems or --pending)")
         return 0
-    todo = [s for s in stems if _read_json(out_dir / f"{s}.json") is None]
-    skipped = len(stems) - len(todo)
+    todo, skipped = {}, 0
+    for stem in stems:
+        try:
+            current = _fingerprint(_source_text(vault, stem))
+        except OSError:
+            current = ""
+        expected = approved.get(stem, current)
+        if current == expected and _is_current(_read_json(out_dir / f"{stem}.json"), current):
+            skipped += 1
+        else:
+            todo[stem] = expected
     if args.limit:
-        todo = todo[:args.limit]
-    if args.write_stems:  # exactly what this run previews: filtered and limited
-        snap = Path(args.write_stems)
-        snap.parent.mkdir(parents=True, exist_ok=True)
-        snap.write_text("".join(s + "\n" for s in todo), encoding="utf-8")
+        todo = dict(list(todo.items())[:args.limit])
 
     key = ""
     if not args.dry_run:
@@ -502,7 +554,7 @@ def main(argv=None) -> int:
     def run(stem):
         return map_stem(stem, vault, out_dir, model=args.model, key=key,
                         chunk_chars=args.chunk_chars, timeout=args.timeout,
-                        max_tokens=args.max_tokens, dry_run=args.dry_run)
+                        max_tokens=args.max_tokens, dry_run=args.dry_run, expected_hash=todo[stem])
 
     results, started = [], time.monotonic()
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -520,6 +572,13 @@ def main(argv=None) -> int:
             elif r.get("attempt_errors"):
                 _log_error(out_dir, {**r, "status": "retried"})
 
+    if args.write_stems:
+        snap = Path(args.write_stems)
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        previewed = {r["stem"]: r["source_sha256"] for r in results if r["status"] == "dry-run"}
+        snap.write_text("".join(f"{stem}\t{previewed[stem]}\n" for stem in todo if stem in previewed),
+                        encoding="utf-8")
+
     count = {s: sum(r["status"] == s for r in results)
              for s in ("ok", "empty", "error", "dry-run")}
     usage = {k: sum((r.get("usage_this_run") or {}).get(k, 0) for r in results)
@@ -533,7 +592,7 @@ def main(argv=None) -> int:
           f"{usage['prompt_tokens']} out {usage['completion_tokens']} reasoning "
           f"{usage['reasoning_tokens']} | cost ${usage['cost']:.4f}")
     if results and not args.dry_run:
-        print(f"digest: {write_digest(out_dir)}")
+        print(f"digest: {write_digest(out_dir, vault)}")
     return 1 if count["error"] else 0
 
 

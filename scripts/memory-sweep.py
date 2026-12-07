@@ -144,6 +144,8 @@ def _dup_skip(vec, valid_from: str, items: list, threshold: float = 0.92) -> boo
     valid_from is een flip-back ("Jim zoekt weer een baan") en moet door
     naar de reconcile-laag in plaats van stil te verdwijnen.
     """
+    if hasattr(items, "dup_skip"):  # _corpus.Corpus: one matrix product
+        return items.dup_skip(vec, valid_from, threshold)
     for it in items:
         v = it.get("vec")
         if not v or emb.cosine(vec, v) <= threshold:
@@ -154,6 +156,36 @@ def _dup_skip(vec, valid_from: str, items: list, threshold: float = 0.92) -> boo
         if not vu or (valid_from or "") <= vu:
             return True
     return False
+
+
+def _shared_corpus():
+    """The process-wide numpy corpus, or None (numpy missing, KB_CORPUS=0, load failed)."""
+    try:
+        import _corpus
+        return _corpus.shared(sync=True)
+    except Exception:
+        return None
+
+
+def _note_written(existing, pool, path, title, status, today, valid_from, volatility, body, vec):
+    """Make a memory the sweep just wrote visible to the next candidate."""
+    if hasattr(existing, "add"):
+        existing.add(str(path), title, status, today, valid_from, volatility, body, vec)
+        return
+    existing.append({"vec": vec, "status": status, "valid_until": ""})
+    pool.append({
+        "path": str(path), "title": title, "status": status,
+        "created": today, "valid_from": valid_from,
+        "volatility": volatility, "body": body, "vec": vec,
+    })
+
+
+def _drop_from_pool(existing, pool, path):
+    """Remove a memory the sweep just closed from the reconcile pool (not from the dedup view)."""
+    if hasattr(existing, "drop_from_pool"):
+        existing.drop_from_pool(str(path))
+        return pool
+    return [it for it in pool if it["path"] != path]
 
 
 def _expire_pass() -> int:
@@ -257,7 +289,7 @@ def _read_heartbeat() -> dict:
         return {}
 
 
-def _write_heartbeat(summary: dict, partial: bool = False) -> None:
+def _write_heartbeat(summary: dict, partial: bool = False, rescan_rot: bool = True) -> None:
     """Schrijf de heartbeat-status naar <vault>/.claude/memory-sweep-status.json.
 
     partial=True is de TUSSENSTAND na elk verwerkt transcript (TASK-246). Zonder
@@ -281,7 +313,7 @@ def _write_heartbeat(summary: dict, partial: bool = False) -> None:
     out["running"] = partial
     out["provider"] = _llm.providers()[0] if _llm.providers() else ""
     out["is_local"] = _llm.is_local()
-    if partial:
+    if partial or not rescan_rot:
         prev = _read_heartbeat()
         for k in ROT_KEYS:
             if k in prev:
@@ -355,8 +387,14 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
                       max_memories_per_transcript: int = MAX_MEMORIES_PER_TRANSCRIPT,
                       ignore_watermark: bool = False,
                       chunk_budget: int = CHUNK_BUDGET,
-                      time_budget: int = TIME_BUDGET_SEC) -> dict:
+                      time_budget: int = TIME_BUDGET_SEC,
+                      maintenance_only: bool = False) -> dict:
     """Verwerk pending (of alle) transcripts naar memory-files.
+
+    maintenance_only=True verwerkt geen transcripts en draait alleen de
+    onderhoudspasses. KB_SWEEP_SKIP_MAINTENANCE=1 doet het omgekeerde: alleen
+    transcripts, geen passes. Een dream die per transcript een aanroep doet,
+    zet dat aan en roept aan het eind een keer maintenance_only aan.
 
     Bij ignore_watermark=True worden ALLE *.jsonl in 01-raw/transcripts/ verwerkt,
     ongeacht de .swept-watermark. Dedup voorkomt dubbele memory-files (idempotent).
@@ -403,7 +441,11 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
     # Bouw todo VOOR de probe-guard: ignore_watermark pakt ALLE transcripts (geen cap),
     # normaal alleen pending met max_transcripts-limiet.
     # Bij --all belooft het commando volledigheid; de cap breekt die belofte.
-    if ignore_watermark:
+    skip_maintenance = (os.environ.get("KB_SWEEP_SKIP_MAINTENANCE") == "1"
+                        and not maintenance_only)
+    if maintenance_only:
+        todo = []
+    elif ignore_watermark:
         tdir = vault_root() / "01-raw" / "transcripts"
         todo = sorted(tdir.glob("*.jsonl")) if tdir.exists() else []
     else:
@@ -417,9 +459,16 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
         _write_heartbeat(s)
         return s
 
-    existing = _dedup_items()
-    existing_body_keys = {it.get("body_key") for it in existing if it.get("body_key")}
     today = date.today().isoformat()
+    existing, pool = [], []
+    existing_body_keys = set()
+    corpus = _shared_corpus() if todo else None
+    if todo and corpus is None:
+        existing = _dedup_items()
+        existing_body_keys = {it.get("body_key") for it in existing if it.get("body_key")}
+    elif corpus is not None:
+        existing = corpus
+        existing_body_keys = corpus.body_keys()
 
     # Reconcile-pool: bestaande memories met body/status/valid_from/vec,
     # waartegen nieuwe kandidaten op schrijfmoment worden gereconciled
@@ -433,7 +482,11 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
         import _maintenance as _mnt_pool
         import _reconcile
         _reconcile_fn = _reconcile.reconcile
-        pool = _mnt_pool.current_items(statuses=("current", "unverified"))
+        if corpus is not None:
+            import _corpus
+            pool = _corpus.PoolView(corpus)
+        elif todo:
+            pool = _mnt_pool.current_items(statuses=("current", "unverified"))
     except Exception:
         # Star-args on purpose: the fallback's contract is "always ADD,
         # never supersede" regardless of inputs. A fixed parameter list here
@@ -562,15 +615,10 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
                                             f"{_reconcile_prompt_version()}): "
                                             "nieuw feit vervangt dit")):
                                 s["reconciled_superseded"] += 1
-                                pool = [it for it in pool if it["path"] != old["path"]]
-                    existing.append({"vec": vec, "status": status, "valid_until": ""})
+                                pool = _drop_from_pool(existing, pool, old["path"])
+                    _note_written(existing, pool, path, title, status, today,
+                                  valid_from, volatility, body, vec)
                     existing_body_keys.add(body_key)
-                    pool.append({
-                        "path": str(path), "title": title, "status": status,
-                        "created": today, "valid_from": valid_from,
-                        "volatility": volatility,
-                        "body": body, "vec": vec,
-                    })
                     s["written"] += 1
                     s[status] += 1
                     written_for_tp += 1
@@ -589,6 +637,13 @@ def _run_sweep_locked(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
             _write_heartbeat(s, partial=True)
     voortgang.close(f"({s['written']} memories geschreven, "
                     f"{s['duplicates']} duplicaten)")
+
+    if skip_maintenance:
+        # Alleen de heartbeat; de rot-telling is een corpusscan en blijft op de
+        # vorige waarde tot de maintenance-only aanroep. running=False blijft
+        # gelden: de dream-watchdog leest daar het einde van de aanroep uit.
+        _write_heartbeat(s, rescan_rot=False)
+        return s
 
     # Fail-soft: een malformed memory-file mag de sweep-afronding (heartbeat,
     # onderhoudspas) niet blokkeren.
@@ -661,7 +716,8 @@ def run_sweep(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
               max_memories_per_transcript: int = MAX_MEMORIES_PER_TRANSCRIPT,
               ignore_watermark: bool = False,
               chunk_budget: int = CHUNK_BUDGET,
-              time_budget: int = TIME_BUDGET_SEC) -> dict:
+              time_budget: int = TIME_BUDGET_SEC,
+              maintenance_only: bool = False) -> dict:
     """Draai een sweep, maar alleen als dit proces de single-flight lock krijgt.
 
     De sweep verwerft het slot zelf in plaats van aan te nemen dat een launcher
@@ -682,7 +738,7 @@ def run_sweep(max_transcripts: int = 10, max_chunks: int = MAX_CHUNKS,
             max_transcripts=max_transcripts, max_chunks=max_chunks,
             max_memories_per_transcript=max_memories_per_transcript,
             ignore_watermark=ignore_watermark, chunk_budget=chunk_budget,
-            time_budget=time_budget)
+            time_budget=time_budget, maintenance_only=maintenance_only)
 
 
 def main(argv=None) -> int:
@@ -696,6 +752,8 @@ def main(argv=None) -> int:
               f"  --max-per-transcript  memories per transcript "
               f"(default {MAX_MEMORIES_PER_TRANSCRIPT})\n"
               "  --all                 negeer de watermark en de caps; verwerk alles\n"
+              "  --maintenance-only    geen transcripts, alleen de onderhoudspasses\n"
+              "  (KB_SWEEP_SKIP_MAINTENANCE=1: alleen transcripts, geen passes)\n"
               f"\nChunks per transcript: {MAX_CHUNKS} (KB_SWEEP_MAX_CHUNKS)\n"
               f"Budget per run: {CHUNK_BUDGET} chunks (KB_SWEEP_CHUNK_BUDGET)")
         return 0
@@ -715,7 +773,7 @@ def main(argv=None) -> int:
             mm = MAX_MEMORIES_PER_TRANSCRIPT
     ignore = "--all" in argv
     s = run_sweep(max_transcripts=mx, max_memories_per_transcript=mm,
-                  ignore_watermark=ignore)
+                  ignore_watermark=ignore, maintenance_only="--maintenance-only" in argv)
     if s.get("skipped") == "lock":
         print("memory-sweep: overgeslagen, er draait al een sweep")
     elif s.get("enabled"):

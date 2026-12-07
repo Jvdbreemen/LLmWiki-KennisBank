@@ -145,7 +145,7 @@ def is_agent_invocation(src) -> bool:
         entrypoint, prompts = None, 0
         with Path(src).open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"user"' not in line:
+                if not line.strip():
                     continue
                 try:
                     rec = json.loads(line)

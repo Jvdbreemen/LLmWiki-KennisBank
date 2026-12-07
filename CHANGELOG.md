@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scripts/nightly-dream.py`: one unattended nightly pass, local model first, on time.**
+  Runs `import-cc-history.py`, then `memory-sweep.py` (`KB_SWEEP_SKIP_MAINTENANCE=1` per call), then
+  `memory-sweep.py --maintenance-only` ONCE, then `wiki-distill.py --pending`. Every phase tries the local model first
+  (`KB_LLM_PROVIDERS=ollama`); only what the local pass did not finish goes to a cloud pass, and only when one is
+  configured (`--cloud-provider openrouter --cloud-model M`, key from the environment variable). With a cloud configured
+  the last `--cloud-minutes` of a phase window are reserved for it, so a slow local model cannot eat the night; every
+  phase ends at `--deadline HH:MM` and nothing is started after it. One run at a time (pid lock), child processes get a
+  closed stdin, the result goes to `.claude/nightly-dream-last.json`, and `--notify-cmd` runs a command with the
+  summary on stdin. Exit 0 done, 2 partial, 3 already running. Tests: `tests/test_nightly_dream.py` (12), and each
+  rule was broken on purpose to see a test go red (8 of 8).
+
+- **`scripts/wiki-distill.py`: the wiki step of `/destilleer` without a session driving it.**
+  A stripped transcript goes through one extraction call (the model `_llm.generate()` resolves from the `KB_LLM_*`
+  settings, local first), then per candidate `find-similar.py` decides: a new article from the template, or an
+  append-only extension of the existing one (new key points under `## Aanvullingen (<date>)`; every old line must
+  still be there in the same order, checked in code, so a model that rewrites an article is refused; `safe-edit.py`
+  is not used because it refuses in a vault with any unrelated dirty file). Provenance is written as
+  `[[raw-sessie-...]]`, `kb-normalize.py` runs on every touched article, and `kb-lint.py --json` is fail-closed: an
+  article with missing or dangling provenance, or a lint that cannot be read, is reverted. The import stub gets its
+  summary, and only the transcripts that went through are marked in `.distilled`. `--pending --minutes N` or
+  `--deadline HH:MM` for a nightly job, `--dry-run` writes nothing. Child processes get a closed stdin, because
+  `distill-notify.py` reads stdin first and hung a nightly run for 60 s on an inherited one. Tests:
+  `tests/test_wiki_distill.py` (15), red on the removed stdin fix and on the removed append-only guard.
+
+- **A faster memory sweep: one corpus load per process, exact neighbour search in one matrix product, maintenance once per run.**
+  The sweep loaded the whole memory corpus twice per call and compared every candidate with a pure-Python
+  cosine loop, and the end-of-call maintenance asked the vector index for the neighbours of every memory one by
+  one. On a vault of about 9,700 memories that cost roughly 3 minutes at the start of every call, about 22 s per
+  candidate and about 45 minutes in the neighbour pass. Now `scripts/_corpus.py` builds a numpy corpus once per
+  process (vectors straight from the index's own tables, with a derived sidecar file for the memories the index does
+  not hold, so they are no longer re-embedded on every call), candidates are matched with one matrix product
+  (about 7 ms per candidate), and `neighbour_map` returns the same pair set in about 3 seconds (identical pair sets
+  and cosines within 1e-6 on all items; the old code kept as the fallback when numpy or the index is unavailable,
+  `KB_CORPUS=0` switches the new path off). `KB_SWEEP_SKIP_MAINTENANCE=1` makes a call process candidates only and
+  `memory-sweep.py --maintenance-only` runs the dedupe, supersede and cluster passes once at the end of a run.
+  `supersede_pass` remembers the judge's "no" answers in a derived file keyed by both bodies and the prompt and
+  model version, so the same pairs are not judged again on every run (`KB_JUDGE_CACHE=0` disables it).
+
 - **OMP (oh-my-pi) as a setup target.** `setup.sh --agents omp` registers the
   `kennisbank` MCP server in `~/.omp/agent/mcp.json` as a key-scoped merge that
   keeps every other server, writes the KennisBank instructions as an
@@ -57,6 +95,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It only understood Claude Code records, so 18 archived Codex sessions
   stripped to 0 characters and looked like sessions with nothing to learn. It
   now falls back to the sweep's three-format reader.
+
+- **`recall` no longer hangs over MCP stdio on Windows (TASK-261).** The
+  read-only index opens in `kb-recall.py` still ran `import sqlite_vec`,
+  whose `__init__` imports numpy. Inside the stdio MCP server on Windows,
+  loading numpy's DLLs during a request blocks behind the pending stdin read,
+  so `recall` never answered (over 120 s from Hermes, 3.8 s in-process). The
+  read path now loads vec0 through `_kbindex.vec0_extension()` like the rest
+  of the code since TASK-120, which also keeps numpy off every prompt hook.
 
 - **`setup.sh` installed into WSL when Windows meant Git Bash.** On Windows a
   plain `bash` can resolve to System32's WSL bash, even inside Git Bash.

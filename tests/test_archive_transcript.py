@@ -207,6 +207,12 @@ class AgentInvocationTest(unittest.TestCase):
                      encoding="utf-8")
         self.assertFalse(mod._is_agent_invocation(p))
 
+    def test_truncated_user_type_keeps_the_session(self):
+        p = self.tmp / "truncated-type.jsonl"
+        p.write_text(json.dumps(_user("first", "sdk-cli")) + '\n{"type": "us',
+                     encoding="utf-8")
+        self.assertFalse(mod._is_agent_invocation(p))
+
     def test_no_user_record_or_garbage_fails_open(self):
         p = self.tmp / "garbage.jsonl"
         p.write_text("not json\n{\"type\": \"summary\"}\n", encoding="utf-8")

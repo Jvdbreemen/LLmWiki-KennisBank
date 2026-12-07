@@ -11,3 +11,6 @@ pytest==8.3.4
 # de eigen _frontmatter-parser is bewust minimaal en kan de geneste
 # OKF-structuren (generated: {...}, sources: [-{...}]) niet valideren.
 PyYAML==6.0.2
+# numpy: the optional fast path of scripts/_corpus.py (one corpus load, one matrix product).
+# The product runs without it; CI installs it so tests/test_corpus_speedup.py exercises that path.
+numpy==2.5.0

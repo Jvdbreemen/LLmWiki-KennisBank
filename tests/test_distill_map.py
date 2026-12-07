@@ -234,7 +234,9 @@ class DistillMapTest(unittest.TestCase):
         self._toggle(True)
         self._transcript("s1", "vraag", "antwoord")
         self.out.mkdir(parents=True)
-        (self.out / "s1.json").write_text("{}", encoding="utf-8")
+        dm._write_json(self.out / "s1.json", {
+            "stem": "s1", "status": "ok", "candidates": [],
+            "source_sha256": dm._fingerprint(dm._source_text(self.vault, "s1"))})
         with mock.patch.object(dm, "_post", side_effect=AssertionError("network!")):
             self.assertEqual(dm.main(["s1"]), 0)
 
@@ -383,7 +385,10 @@ class DistillMapTest(unittest.TestCase):
             self._transcript(s, "vraag", "antwoord")
         snap = self.vault / "nieuw" / "map" / "snap.txt"
         dm.main(["s1", "s2", "s3", "--dry-run", "--limit", "2", "--write-stems", str(snap)])
-        self.assertEqual(snap.read_text(encoding="utf-8").split(), ["s1", "s2"])
+        rows = [line.split("\t") for line in snap.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([stem for stem, _ in rows], ["s1", "s2"])
+        for stem, fingerprint in rows:
+            self.assertEqual(fingerprint, dm._fingerprint(dm._source_text(self.vault, stem)))
 
     def test_charge_is_persisted_before_a_kill_mid_retry(self):
         class Killed(BaseException):
@@ -420,14 +425,68 @@ class DistillMapTest(unittest.TestCase):
             list(it)
         self.assertIn("0/1 done, 1 running", buf.getvalue())
 
+    def test_labelled_yaml_and_uri_credentials_are_redacted_before_upload(self):
+        self._toggle(True)
+        self._transcript("s1", "password: correct horse battery staple",
+                         "postgresql://alice:demo-pass@db/app")
+        with mock.patch.object(dm, "_post", return_value=(200, _ok_body([]))) as post:
+            self.assertEqual(dm.main(["s1"]), 0)
+        sent = post.call_args.args[1]["messages"][-1]["content"]
+        for secret in ("correct", "horse", "battery", "staple", "alice", "demo-pass"):
+            self.assertNotIn(secret, sent)
+        self.assertIn("db/app", sent)
+        payload = "token" * 100_000
+        self.assertEqual(dm.redact(payload), payload)
+
+    def test_changed_transcript_requires_new_approval_and_replaces_stale_output(self):
+        self._toggle(True)
+        self._transcript("s1", "original prompt")
+        snap = self.vault / "snapshot.txt"
+        self.assertEqual(dm.main(["s1", "--dry-run", "--write-stems", str(snap)]), 0)
+        with mock.patch.object(dm, "_post", return_value=(200, _ok_body([
+                {"title": "Original candidate", "project": "p"}]))):
+            self.assertEqual(dm.main(["--stems-file", str(snap)]), 0)
+
+        self._transcript("s1", "edited prompt")
+        with mock.patch.object(dm, "_post", side_effect=AssertionError("unapproved upload")):
+            self.assertEqual(dm.main(["--stems-file", str(snap)]), 1)
+        self.assertNotIn("Original candidate", dm.write_digest(self.out, self.vault).read_text(
+            encoding="utf-8"))
+        self.assertEqual(dm.main(["s1", "--dry-run", "--write-stems", str(snap)]), 0)
+        with mock.patch.object(dm, "_post", return_value=(200, _ok_body([]))) as post:
+            self.assertEqual(dm.main(["--stems-file", str(snap)]), 0)
+        self.assertEqual(post.call_count, 1)
+        self.assertIn("edited prompt", post.call_args.args[1]["messages"][-1]["content"])
+
+    def test_duplicate_stems_share_one_worker(self):
+        self._toggle(True)
+        self._transcript("s1", "some prompt")
+        snap = self.vault / "snapshot.txt"
+        self.assertEqual(dm.main(["s1", "s1", "--dry-run", "--write-stems", str(snap)]), 0)
+        row = snap.read_text(encoding="utf-8")
+        self.assertEqual(len(row.splitlines()), 1)
+        snap.write_text(row + row, encoding="utf-8")
+        with mock.patch.object(dm, "_post", return_value=(200, _ok_body([]))) as post:
+            self.assertEqual(dm.main(["--stems-file", str(snap)]), 0)
+        self.assertEqual(post.call_count, 1)
+
+    def test_ledger_keeps_new_charges_after_a_torn_record(self):
+        ledger = self.vault / "spent.jsonl"
+        ledger.write_bytes(b'{"cost":0.001}\n{"cost":0.')
+        dm._append_ledger(ledger, [{"cost": 0.002}])
+        self.assertEqual([item["cost"] for item in dm._read_ledger(ledger)], [0.001, 0.002])
+
     def test_digest_groups_by_project(self):
         self.out.mkdir(parents=True)
-        (self.out / "a.json").write_text(json.dumps({"stem": "a", "candidates": [
+        self._transcript("a", "vraag")
+        (self.out / "a.json").write_text(json.dumps({
+            "stem": "a", "status": "ok",
+            "source_sha256": dm._fingerprint(dm._source_text(self.vault, "a")), "candidates": [
             {"title": "T1", "project": "otgw", "summary": "s"}]}), encoding="utf-8")
         # Side files in the same dir crashed the digest after the full run.
         (self.out / "_triage.json").write_text("[1, 2]", encoding="utf-8")
         (self.out / "odd.json").write_text("[]", encoding="utf-8")
-        path = dm.write_digest(self.out)
+        path = dm.write_digest(self.out, self.vault)
         text = path.read_text(encoding="utf-8")
         self.assertIn("## otgw (1)", text)
         self.assertIn("[a] **T1**", text)
