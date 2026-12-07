@@ -1,9 +1,10 @@
 ---
 id: TASK-264
 title: Release KennisBank v0.41.0
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07T21:12:08Z'
+updated_date: '2026-12-07T21:24:45Z'
 labels: []
 dependencies: []
 references:
@@ -22,6 +23,12 @@ Publish the next minor release from reviewed upstream main, including Windows MC
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Release gates pass and the release PR receives review
-- [ ] #2 Publish a tag pointing to the verified release merge on upstream main
+- [x] #1 Release gates pass and the release PR receives review
+- [x] #2 Publish a tag pointing to the verified release merge on upstream main
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Published v0.41.0. PR #189 passed CI and Copilot review. The tag and GitHub release point to the verified upstream merge ce11b52.
+<!-- SECTION:FINAL_SUMMARY:END -->

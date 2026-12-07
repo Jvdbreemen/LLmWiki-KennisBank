@@ -1,10 +1,10 @@
 ---
 id: TASK-259
 title: setup.sh refuses to run under WSL against a Windows checkout
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-10-21T22:54:00Z'
-updated_date: '2026-10-21T23:21:00Z'
+updated_date: '2026-12-07T21:24:39Z'
 labels:
   - setup
   - windows

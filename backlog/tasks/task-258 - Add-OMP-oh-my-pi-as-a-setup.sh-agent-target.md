@@ -1,10 +1,10 @@
 ---
 id: TASK-258
 title: Add OMP (oh-my-pi) as a setup.sh agent target
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-10-21T21:21:00Z'
-updated_date: '2026-10-21T21:45:00Z'
+updated_date: '2026-12-07T21:24:38Z'
 labels:
   - omp
   - agents

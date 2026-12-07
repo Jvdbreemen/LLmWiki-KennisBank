@@ -1,9 +1,10 @@
 ---
 id: TASK-261
 title: 'kb-mcp: recall deadlocks over stdio on Windows (lazy numpy import)'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-11-02T18:46:00Z'
+updated_date: '2026-12-07T21:24:40Z'
 labels:
   - bug
   - mcp

@@ -3,10 +3,10 @@ id: TASK-260
 title: >-
   Make the post-install MCP smoke model-free and give it a budget a busy machine
   fits in
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-10-21T22:54:00Z'
-updated_date: '2026-10-21T23:21:00Z'
+updated_date: '2026-12-07T21:24:39Z'
 labels:
   - setup
   - mcp

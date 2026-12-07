@@ -1,10 +1,10 @@
 ---
 id: TASK-262
 title: Opt-in cloud map step for draining a large /destilleer backlog
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-11-19T23:46:00Z'
-updated_date: '2026-11-20T11:57:00Z'
+updated_date: '2026-12-07T21:24:43Z'
 labels:
   - destilleer
   - llm
@@ -28,7 +28,7 @@ When hundreds of archived transcripts wait for distillation, the agent-driven /d
 - [x] #6 Resumable: existing per-stem output is skipped; outputs live outside scratch
 - [x] #7 /destilleer documents the optional map+reduce path with per-batch watermarking
 - [x] #8 Trial batch of ~10 stems run with real token/cost/JSON-valid numbers reported before the full drain
-- [ ] #9 pytest suite green
+- [x] #9 pytest suite green
 <!-- AC:END -->
 
 ## Implementation Notes
