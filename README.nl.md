@@ -76,7 +76,23 @@ Geheugensystemen van leveranciers (Mem0, Zep, Letta, Cognee) zijn krachtig maar 
 
 De ontwerpvoorkeur is overal dezelfde: **deterministisch waar mogelijk, LLM alleen waar het oordeelsvermogen toevoegt, fail-open overal**. Een dood model blokkeert nooit een sessie, verliest nooit een transcript, en verwijdert nooit geverifieerde kennis.
 
-## Functie-highlights (v0.40.0)
+## Functie-highlights (v0.41.0)
+
+### Nieuw in v0.41.0
+
+**Werk een destillatieachterstand weg.** De nachtelijke workflow kan import,
+geheugenonderhoud en wikidestillatie gepland uitvoeren, met het lokale model
+als eerste keuze. De handmatige cloudstap van `/destilleer` staat standaard uit.
+Die redigeert transcripttekst en koppelt de preview aan de exacte inhoud
+waarvoor toestemming is gegeven voor het gekozen OpenRouter-model.
+
+**Sneller geheugenonderhoud.** De sweep laadt het corpus één keer. Als NumPy en
+de index beschikbaar zijn, berekent hij exacte buurmatches in batches.
+
+**Windows MCP en agentintegraties.** Recall laadt de SQLite-vectorextensie
+rechtstreeks om een deadlock via stdio op Windows te voorkomen. Hermes kan
+sessies op leeftijd selecteren en beoordeelde ID's archiveren. De installer
+ondersteunt oh-my-pi (OMP).
 
 ### Nieuw in v0.40.0
 
