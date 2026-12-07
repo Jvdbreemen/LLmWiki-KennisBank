@@ -73,7 +73,21 @@ Vendor memory systems (Mem0, Zep, Letta, Cognee) are powerful but cloud-shaped: 
 
 The design bias throughout: **deterministic where possible, LLM only where it adds judgment, fail-open everywhere**. A dead model never blocks a session, never loses a transcript, and never deletes verified knowledge.
 
-## Feature highlights (v0.40.0)
+## Feature highlights (v0.41.0)
+
+### New in v0.41.0
+
+**Distill a backlog.** The local-first nightly workflow can run import,
+memory sweep and wiki distillation on a schedule. The manual cloud map step for
+`/destilleer` is off by default. It redacts transcript text and ties the preview
+to the exact content approved for the chosen OpenRouter model.
+
+**Faster memory maintenance.** The sweep loads the corpus once. When NumPy and
+the index are available, it computes exact neighbour matches in batches.
+
+**Windows MCP and agent integrations.** Recall loads the SQLite vector extension
+directly to avoid a Windows stdio deadlock. Hermes session cleanup can select
+sessions by age and archive reviewed IDs, and setup supports oh-my-pi (OMP).
 
 ### New in v0.40.0
 

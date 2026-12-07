@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-07
+
 ### Added
 
 - **`scripts/nightly-dream.py`: one unattended nightly pass, local model first, on time.**
@@ -77,10 +79,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `kennisbank-llm.json`, so background jobs stay local. Failed calls are
   recorded with status and body and retried on the next run; finished chunks
   are cached, so a rerun redoes only what failed. `--reasoning low` serves
-  models where reasoning cannot be disabled. Measured on a 364-transcript
+  models where reasoning cannot be disabled. A preview records a fingerprint
+  of each redacted transcript. Changed text requires renewed approval and
+  stale candidates are excluded from the digest. Measured on a 364-transcript
   backlog: 42.8M characters for about $1.50.
 
 ### Fixed
+
+- **Hermes session archiving now supports an inactivity threshold in hours.**
+  The skill can preview matches and archive approved IDs through the Hermes
+  API. It preserves pinned, hidden and active sessions, records the archived
+  IDs for recovery, and uses the full session ID to avoid log filename collisions.
+  Versions without the exact-ID API stop with instructions to use the app.
 
 - **SessionEnd archived one-shot SDK calls as sessions, and could drop real
   ones.** The agent-invocation filter read only the first line for a
@@ -2616,7 +2626,8 @@ The integration grew out of a hands-on test of Understand-Anything against a rea
 
 - Initial release. Core slash commands (`/sessielog`, `/wiki`, `/intake`, `/stale`), four utility scripts (`auto-crosslink.py`, `intake-scan.py`, `semantic-tiling.py`, `stale-check.py`), session-log and wiki-article templates, vault scaffolding via `setup.sh`, `/autoresearch` skill, `CLAUDE.md.template`.
 
-[Unreleased]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.37.0...v0.39.0
 [0.37.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.36.0...v0.37.0
