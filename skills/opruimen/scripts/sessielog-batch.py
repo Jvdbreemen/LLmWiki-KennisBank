@@ -526,7 +526,7 @@ def zelftest():
     env = os.environ.get("KENNISBANK_VAULT")
     try:
         os.environ["KENNISBANK_VAULT"] = "/tmp/x"
-        check("vault() volgt KENNISBANK_VAULT", vault() == "/tmp/x", vault())
+        check("vault() volgt KENNISBANK_VAULT", vault() == os.path.abspath("/tmp/x"), vault())
         del os.environ["KENNISBANK_VAULT"]
         check("vault() zonder env is ~/KennisBank",
               vault() == os.path.abspath(os.path.expanduser("~/KennisBank")), vault())

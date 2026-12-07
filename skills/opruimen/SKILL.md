@@ -56,30 +56,29 @@ Archiveer, verwijder nooit:
 python3 scripts/archiveer_hermes_sessies.py --a2a-klein
 python3 scripts/archiveer_hermes_sessies.py --ouder-dan-vandaag
 python3 scripts/archiveer_hermes_sessies.py --ouder-dan-uren 12
-python3 scripts/archiveer_hermes_sessies.py --ids <id> <id> --yes
+python3 scripts/archiveer_hermes_sessies.py --ids <id> <id>
 ```
 
 `--ouder-dan-uren N` selecteert alles zonder activiteit in de laatste N uur.
 
-Na een Hermes-update kan de script-herstart misgaan: het script herstart zichzelf
-alleen als de systeempython ouder is dan 3.10, maar een nieuwere systeempython
-zonder `yaml` strooit ook. Roept het script dan direct aan met
-`$HERMES_HOME/hermes-agent/venv/bin/python3`.
+Zonder `--yes` leest het script alleen de selectie. Controleer de kandidaten en
+geef daarna de goedgekeurde ids expliciet door:
 
-Zonder `--yes` is het een proefrun: dezelfde selectie, niets gewijzigd. Die proefrun
-werkt ook op recente Hermes-versies, maar de archiveerstap zelf niet: `SessionDB` heeft
-geen `set_session_archived` meer. Archiveer daarom met de CLI:
+```bash
+python3 scripts/archiveer_hermes_sessies.py --ids <id> <id> --yes
+```
+
+De uitvoering gebruikt `SessionDB.set_session_archived` als de geïnstalleerde
+Hermes-versie die methode aanbiedt en bewaart de gearchiveerde ids voor herstel.
+Ontbreekt de methode, archiveer dan de beoordeelde sessies afzonderlijk in de
+Hermes-app. De CLI heeft ook een eigen batchselectie:
 
 ```bash
 hermes sessions archive --older-than 12h --include-open --dry-run
-hermes sessions archive --older-than 12h --include-open --yes
 ```
 
-Dat is soft-hide: niets wordt verwijderd. `--include-open` is nodig omdat de CLI anders
-alleen sessies met een `ended_at` pakt, en een nooit afgesloten sessie heeft die niet.
-De CLI schrijft geen terugzetlijst en kent geen `unarchive`; bewaar de ids zelf (uit de
-`--dry-run`) als je wilt kunnen terugzetten. Terugzetten gaat daarna via de
-archiefweergave in de app of met `archived=0` in `state.db`.
+Die selectie moet apart worden beoordeeld. De CLI schrijft geen terugzetlijst.
+Bewaar de geselecteerde ids als je die route gebruikt.
 
 Wat je moet weten voordat je filters intikt:
 
