@@ -1,0 +1,657 @@
+"""A single-layer search that takes its candidates from the bit vectors.
+
+On a layout 3 index (see tests/test_bit_layout.py) a search that names exactly
+one layer no longer reads every float vector of that layer. It asks sqlite-vec
+for the documents whose bit vector is nearest to the query's (Hamming distance,
+one bit per dimension), a shortlist of 200, reads the exact distance of those
+200 from their float vectors, and goes on with the nearest ``pool`` of them.
+Pool, lexical arm, fusion, threshold and status filter are what they were.
+
+What these tests pin:
+
+  - the hits are those of the exact search (ids, order, cos, score, fts)
+    whenever the shortlist holds the pool's true candidates. "Holds" is checked
+    in Python per query, with the bound that does not depend on the order
+    sqlite-vec gives equal Hamming distances;
+  - the limit: a nearest neighbour whose bits differ from the query's in more
+    places than those of a shortlist's worth of other documents is NOT found.
+    A fixture built for that shows it, and shows it found by a shortlist that
+    is large enough;
+  - a pool larger than the shortlist is never served from it: the search falls
+    back to the exact scan of the layer (``KB_LAYER_POOL=4096``, ``pool=``, a
+    k above the shortlist);
+  - ``KB_LAYER_SHORTLIST=0`` turns the shortlist off, a positive number sets
+    its size, anything else is ignored;
+  - nothing changes for a search over several layers or over all of them, nor
+    on an index of layout 1 or 2, also at a dimension that could carry bits.
+
+Real sqlite-vec, fake low-dimensional vectors, no embedding model.
+"""
+from __future__ import annotations
+
+import os
+import random
+import sqlite3
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import _kbindex  # noqa: E402
+from tests import _legacy_index as legacy  # noqa: E402
+
+DIM = 64
+EMBED_ID = "ollama:test"
+WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+         "hotel", "india", "juliet", "kilo", "lima"]
+FUSIONS = ("rrf", "cos", "minmax")
+# Needles for the statement trace, from the fixed part of each statement.
+FLOAT_KNN_SQL = "FROM vec_docs WHERE embedding MATCH"
+BIT_KNN_SQL = "FROM vec_docs WHERE embedding_bit MATCH"
+RESCORE_SQL = "vec_distance_L2(embedding"
+LAYER_SQL = "AND layer ="
+ENV_KEYS = ("KB_LAYER_SHORTLIST", "KB_LAYER_POOL", "KB_MEMORY_FTS")
+
+
+def _corpus(seed: int = 7, n_wiki: int = 40, n_memory: int = 160, dim: int = DIM) -> list:
+    """Documents of two layers in mixed order. Every tenth memory document is
+    superseded: search() filters it after the pool was cut."""
+    rng = random.Random(seed)
+    docs = []
+    for layer, count in (("wiki", n_wiki), ("memory", n_memory)):
+        for n in range(count):
+            docs.append({
+                "path": f"{layer}/{layer[0]}{n:03d}.md", "layer": layer,
+                "status": "superseded" if (layer == "memory" and n % 10 == 9) else "current",
+                "body": " ".join(rng.choice(WORDS) for _ in range(rng.randint(3, 7))),
+                "vector": [rng.gauss(0.0, 1.0) for _ in range(dim)],
+                "file_hash": f"{layer[0]}{n}", "title": f"{layer} {n}",
+                "created": "2026-06-01",
+            })
+    rng.shuffle(docs)
+    return docs
+
+
+def _queries(docs: list, seed: int = 11, n: int = 6) -> list:
+    """Query vectors near a document each, as a real question is near what it
+    asks about."""
+    rng = random.Random(seed)
+    out = []
+    for _ in range(n):
+        base = rng.choice(docs)["vector"]
+        out.append([v + rng.gauss(0.0, 0.6) for v in base])
+    return out
+
+
+def _index(layout: int, docs: list, dim: int = DIM):
+    conn = _kbindex.connect(":memory:")
+    upsert = legacy.make_index(conn, layout, dim, EMBED_ID)
+    _kbindex.set_unit_norm(conn, True)
+    for doc in docs:
+        upsert(conn, **doc)
+    conn.commit()
+    return conn
+
+
+def _f32(vector) -> list:
+    """The unit vector as the index stores it (float32)."""
+    return list(struct.unpack(f"{len(vector)}f", _kbindex._serialize(_kbindex.unit(vector))))
+
+
+def _ranked(docs: list, query, layer: str) -> list:
+    """[(cosine, hamming, path)] of one layer, nearest first. The Hamming
+    distance is that of the sign bits, which is what sqlite-vec stores."""
+    q = _f32(query)
+    q_bits = [v > 0 for v in q]
+    rows = []
+    for doc in docs:
+        if doc["layer"] != layer:
+            continue
+        v = _f32(doc["vector"])
+        rows.append((sum(a * b for a, b in zip(q, v)),
+                     sum(1 for a, b in zip(q_bits, v) if a != (b > 0)),
+                     doc["path"]))
+    rows.sort(reverse=True)
+    return rows
+
+
+def _shortlist_needed(docs: list, query, layer: str, pool: int) -> int:
+    """The shortlist size that certainly holds the ``pool`` nearest documents
+    of the layer: every document whose bits are no farther from the query's
+    than those of the worst of them. Certain, because it counts every document
+    at an equal Hamming distance, whichever of those sqlite-vec returns first."""
+    rows = _ranked(docs, query, layer)
+    worst = max(hamming for _cos, hamming, _path in rows[:pool])
+    return sum(1 for _cos, hamming, _path in rows if hamming <= worst)
+
+
+class Trace:
+    """The SQL one connection ran, for counting statements by their fixed part."""
+
+    def __init__(self, conn):
+        self.statements: list = []
+        conn.set_trace_callback(self.statements.append)
+
+    def clear(self) -> None:
+        self.statements.clear()
+
+    def count(self, needle: str) -> int:
+        return sum(1 for s in self.statements if needle in s)
+
+    def scans(self) -> tuple:
+        """(float KNN, bit KNN, exact distances read) statements."""
+        return (self.count(FLOAT_KNN_SQL), self.count(BIT_KNN_SQL),
+                self.count(RESCORE_SQL))
+
+
+class EnvCase(unittest.TestCase):
+    """No knob of the caller's environment reaches a test."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ENV_KEYS:
+            os.environ.pop(key, None)
+
+    def env(self, **values):
+        return patch.dict(os.environ, {k: str(v) for k, v in values.items()})
+
+    def trace(self, conn) -> Trace:
+        self.addCleanup(conn.set_trace_callback, None)
+        return Trace(conn)
+
+
+class IndexCase(EnvCase):
+    """The same documents in an index of each layout."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = _corpus()
+        cls.v1 = _index(1, cls.docs)
+        cls.v2 = _index(2, cls.docs)
+        cls.v3 = _index(3, cls.docs)
+        cls.queries = _queries(cls.docs)
+
+    @classmethod
+    def tearDownClass(cls):
+        for conn in (cls.v1, cls.v2, cls.v3):
+            conn.close()
+
+    @staticmethod
+    def _cases():
+        for layers in (("wiki",), ("memory",)):
+            for fusion in FUSIONS:
+                for text in ("", "alpha golf? and/or kilo"):
+                    for min_cos, k in ((0.0, 3), (0.2, 8)):
+                        yield dict(layers=layers, fusion=fusion, query_text=text,
+                                   min_cos=min_cos, k=k)
+
+    def exact(self, **kwargs) -> list:
+        """The search with the shortlist turned off: the float scan."""
+        with self.env(KB_LAYER_SHORTLIST=0):
+            return _kbindex.search(self.v3, **kwargs)
+
+
+class FixtureTest(IndexCase):
+
+    def test_the_fixture_is_what_it_says(self):
+        self.assertEqual([_kbindex.vec_layout(c) for c in (self.v1, self.v2, self.v3)],
+                         [1, 2, 3])
+        rows = [c.execute("SELECT doc_id, path, layer, status FROM docs "
+                          "ORDER BY doc_id").fetchall()
+                for c in (self.v1, self.v2, self.v3)]
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(rows[1], rows[2])
+        self.assertEqual(_kbindex.LAYER_SHORTLIST, 200)
+        self.assertEqual(_kbindex.layer_shortlist(), 200)
+        self.assertEqual(_kbindex.layer_pool(3), 20)
+
+
+class ShortlistExactTest(IndexCase):
+    """The hits of the exact search, from a fraction of its reading."""
+
+    def test_a_shortlist_that_holds_the_layer_is_the_exact_search(self):
+        """200 covers both layers of the fixture (40 and 160 documents): the
+        bit statement orders them, the exact distances decide."""
+        trace = self.trace(self.v3)
+        hits = 0
+        for query in self.queries:
+            for case in self._cases():
+                with self.subTest(**case):
+                    trace.clear()
+                    got = _kbindex.search(self.v3, query_vector=query, **case)
+                    self.assertEqual(trace.scans(), (0, 1, 1))
+                    self.assertEqual(got, self.exact(query_vector=query, **case))
+                    self.assertEqual(
+                        got, _kbindex.search(self.v2, query_vector=query, **case),
+                        "not what the float scan of a layout 2 index returns")
+                    hits += len(got)
+        self.assertGreater(hits, 300, "vacuous: next to no hit was compared")
+
+    def test_a_shortlist_smaller_than_the_layer_returns_the_same_when_it_holds_the_pool(self):
+        """120 of the 160 memory documents, a pool of 5. The precondition is
+        checked per query, so a fixture that stops meeting it fails here and
+        not in the comparison."""
+        compared = 0
+        with self.env(KB_LAYER_SHORTLIST=120, KB_LAYER_POOL=5):
+            trace = self.trace(self.v3)
+            for query in self.queries:
+                self.assertLessEqual(
+                    _shortlist_needed(self.docs, query, "memory", 5), 120,
+                    "fixture: the shortlist does not certainly hold the pool")
+                for fusion in FUSIONS:
+                    for text in ("", "alpha golf? and/or kilo"):
+                        with self.subTest(fusion=fusion, text=text):
+                            case = dict(query_vector=query, layers=("memory",), k=5,
+                                        fusion=fusion, query_text=text, statuses=None)
+                            trace.clear()
+                            got = _kbindex.search(self.v3, **case)
+                            self.assertEqual(trace.scans(), (0, 1, 1))
+                            self.assertEqual(got, self.exact(**case))
+                            self.assertEqual(got, _kbindex.search(self.v2, **case))
+                            compared += len(got)
+        self.assertGreater(compared, 100)
+
+    def test_the_candidates_are_the_nearest_of_the_layer_with_their_exact_cosine(self):
+        """Against brute force in Python, not against another SQL statement."""
+        for query in self.queries:
+            for layer in ("wiki", "memory"):
+                with self.subTest(layer=layer):
+                    got = _kbindex.search(self.v3, query_vector=query, k=20,
+                                          layers=(layer,), fusion="cos", statuses=None)
+                    expected = _ranked(self.docs, query, layer)[:20]
+                    self.assertEqual([h["path"] for h in got], [p for _c, _h, p in expected])
+                    for hit, (cos, _hamming, _path) in zip(got, expected):
+                        self.assertAlmostEqual(hit["cos"], cos, places=5)
+
+    def test_the_status_filter_still_comes_after_the_pool(self):
+        """A superseded document takes its place in the pool and is dropped
+        afterwards, as on the float path: the search does not reach past the
+        pool to fill the gap."""
+        seen = 0
+        for query in self.queries:
+            everything = _kbindex.search(self.v3, query_vector=query, k=20,
+                                         layers=("memory",), fusion="cos", statuses=None)
+            current = _kbindex.search(self.v3, query_vector=query, k=20,
+                                      layers=("memory",), fusion="cos")
+            self.assertEqual(current, [h for h in everything if h["status"] == "current"])
+            seen += len(everything) - len(current)
+        self.assertGreater(seen, 0, "vacuous: no superseded document was in a pool")
+
+    def test_a_layer_without_documents(self):
+        trace = self.trace(self.v3)
+        self.assertEqual(
+            _kbindex.search(self.v3, query_vector=self.queries[0], layers=("raw",)), [])
+        self.assertEqual(trace.scans(), (0, 1, 0), "nothing shortlisted, nothing read")
+
+    def test_a_zero_vector_is_answered_and_its_ties_are_not_pinned(self):
+        """Every unit vector is equally far from the zero vector, give or take
+        float32 rounding: the whole layer is one tie. The shortlist answers
+        with the same distances as the float scan. WHICH of the equally far
+        documents it names is not the float scan's choice: two different
+        vectors at exactly the same distance come in the order of their bits,
+        not in the order sqlite-vec stores them. Copies of one vector do keep
+        the float scan's order (TieOrderTest)."""
+        zero = [0.0] * DIM
+        case = dict(query_vector=zero, layers=("wiki",), fusion="cos", k=20)
+        got = _kbindex.search(self.v3, **case)
+        exact = self.exact(**case)
+        self.assertEqual(len(got), 20)
+        self.assertEqual([h["cos"] for h in got], [h["cos"] for h in exact])
+        self.assertLess(len({h["cos"] for h in got}), 20, "vacuous: no tie in the pool")
+        for hit in got:
+            self.assertAlmostEqual(hit["cos"], 0.5, places=5)
+
+    def test_a_query_of_another_dimension_fails_as_it_did(self):
+        short = [0.5] * (DIM - 8)
+        for conn in (self.v2, self.v3):
+            with self.assertRaises(sqlite3.OperationalError):
+                _kbindex.search(conn, query_vector=short, layers=("wiki",))
+
+
+class ShortlistLimitTest(EnvCase):
+    """What a shortlist cannot do, shown on a fixture built against it.
+
+    Eight dimensions. The query points along the first one and is barely
+    positive in the other seven. The TARGET is its nearest neighbour by far
+    (cosine 0.999) but barely negative in those seven: seven of its eight bits
+    differ. Twenty DECOYS are positive everywhere, so their bits equal the
+    query's, and they are much farther away (cosine below 0.8). Ranked by
+    Hamming distance the target comes last of the layer.
+    """
+
+    QUERY = [1.0] + [0.005] * 7
+    TARGET = [1.0] + [-0.005] * 7
+    DIM = 8
+
+    def setUp(self):
+        super().setUp()
+        self.docs = [{"path": "memory/target.md", "layer": "memory", "status": "current",
+                      "body": "target", "vector": self.TARGET, "file_hash": "t",
+                      "title": "target", "created": "2026-06-01"}]
+        for n in range(20):
+            self.docs.append({
+                "path": f"memory/decoy{n:02d}.md", "layer": "memory", "status": "current",
+                "body": "decoy", "vector": [1.0] + [0.35 + 0.02 * n] * 7,
+                "file_hash": f"d{n}", "title": f"decoy {n}", "created": "2026-06-01"})
+        for n in range(6):
+            self.docs.append({
+                "path": f"wiki/w{n}.md", "layer": "wiki", "status": "current",
+                "body": "wiki", "vector": [1.0, 0.02 * (n + 1)] + [0.005] * 6,
+                "file_hash": f"w{n}", "title": f"wiki {n}", "created": "2026-06-01"})
+        self.conn = _index(3, self.docs, dim=self.DIM)
+        self.addCleanup(self.conn.close)
+
+    def _memory(self, **kwargs) -> list:
+        return _kbindex.search(self.conn, query_vector=self.QUERY, k=3,
+                               layers=("memory",), fusion="cos", **kwargs)
+
+    def test_the_fixture_is_adversarial(self):
+        rows = _ranked(self.docs, self.QUERY, "memory")
+        self.assertEqual(rows[0][2], "memory/target.md")
+        self.assertGreater(rows[0][0], 0.999)
+        self.assertEqual(rows[0][1], 7, "seven of the target's eight bits differ")
+        self.assertTrue(all(hamming == 0 and cos < 0.8 for cos, hamming, _p in rows[1:]))
+        self.assertEqual(_shortlist_needed(self.docs, self.QUERY, "memory", 3), 21)
+
+    def test_the_exact_search_finds_the_target(self):
+        with self.env(KB_LAYER_SHORTLIST=0):
+            hits = self._memory()
+        self.assertEqual(hits[0]["path"], "memory/target.md")
+        self.assertGreater(hits[0]["cos"], 0.999)
+
+    def test_a_shortlist_that_is_too_small_misses_the_nearest_neighbour(self):
+        """The limit. 8 candidates by bits, 20 documents ahead of the target:
+        it is not among them, and no exact distance is read for it."""
+        with self.env(KB_LAYER_SHORTLIST=8):
+            trace = self.trace(self.conn)
+            hits = self._memory(pool=3)
+        self.assertEqual(trace.scans(), (0, 1, 1), "the shortlist did not run")
+        self.assertEqual(len(hits), 3)
+        self.assertNotIn("memory/target.md", [h["path"] for h in hits])
+        # What it does return is ranked on exact cosines, not on bits.
+        exact = {path: cos for cos, _h, path in _ranked(self.docs, self.QUERY, "memory")}
+        for hit in hits:
+            self.assertAlmostEqual(hit["cos"], exact[hit["path"]], places=5)
+        self.assertEqual(hits, sorted(hits, key=lambda h: -h["cos"]))
+
+    def test_a_shortlist_that_holds_the_layer_finds_it(self):
+        with self.env(KB_LAYER_SHORTLIST=0):
+            exact = self._memory(pool=3)
+        for size in (21, 32, 200):
+            with self.subTest(shortlist=size):
+                with self.env(KB_LAYER_SHORTLIST=size):
+                    trace = self.trace(self.conn)
+                    hits = self._memory(pool=3)
+                self.assertEqual(trace.scans(), (0, 1, 1))
+                self.assertEqual(hits, exact)
+                self.assertEqual(hits[0]["path"], "memory/target.md")
+
+    def test_the_default_shortlist_holds_this_layer(self):
+        self.assertEqual(self._memory()[0]["path"], "memory/target.md")
+
+
+class FallbackTest(IndexCase):
+    """A pool the shortlist cannot fill is never cut down to it."""
+
+    def _scans(self, conn=None, **kwargs) -> tuple:
+        conn = self.v3 if conn is None else conn
+        trace = self.trace(conn)
+        hits = _kbindex.search(conn, query_vector=self.queries[0], **kwargs)
+        return trace.scans(), hits
+
+    def test_a_pool_from_the_environment_above_the_shortlist_scans_the_floats(self):
+        seen = []
+        real = _kbindex._knn
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append((pool, layer))
+            return real(conn, blob, pool, layer)
+
+        case = dict(layers=("memory",), k=5, fusion="minmax", statuses=None,
+                    query_text="alpha golf")
+        with self.env(KB_LAYER_POOL=4096), patch.object(_kbindex, "_knn", knn):
+            scans, hits = self._scans(**case)
+        self.assertEqual(scans, (1, 0, 0))
+        self.assertEqual(seen, [(4096, "memory")], "the pool asked, inside the layer")
+        with self.env(KB_LAYER_POOL=4096):
+            self.assertEqual(hits, _kbindex.search(
+                self.v2, query_vector=self.queries[0], **case))
+
+    def test_a_pool_argument_above_the_shortlist_scans_the_floats(self):
+        """_experience.experience_hits passes pool=4096 for this reason: its
+        pool has to cover the layer."""
+        for pool in (201, 4096):
+            with self.subTest(pool=pool):
+                case = dict(layers=("memory",), k=5, fusion="cos", pool=pool, statuses=None)
+                scans, hits = self._scans(**case)
+                self.assertEqual(scans, (1, 0, 0))
+                self.assertEqual(hits, _kbindex.search(
+                    self.v2, query_vector=self.queries[0], **case))
+
+    def test_more_hits_than_the_shortlist_scans_the_floats(self):
+        with self.env(KB_LAYER_SHORTLIST=30):
+            scans, hits = self._scans(layers=("memory",), k=31, fusion="cos", statuses=None)
+        self.assertEqual(scans, (1, 0, 0))
+        self.assertEqual(len(hits), 31, "the pool is never smaller than k")
+
+    def test_a_shortlist_below_the_default_pool_scans_the_floats(self):
+        with self.env(KB_LAYER_SHORTLIST=19):
+            scans, hits = self._scans(layers=("wiki",), k=3, fusion="minmax")
+        self.assertEqual(scans, (1, 0, 0))
+        self.assertEqual(hits, _kbindex.search(
+            self.v2, query_vector=self.queries[0], layers=("wiki",), k=3, fusion="minmax"))
+
+    def test_a_pool_equal_to_the_shortlist_is_served_from_it(self):
+        for env, kwargs in (({"KB_LAYER_SHORTLIST": 20}, {}),
+                            ({}, {"pool": 200}),
+                            ({"KB_LAYER_SHORTLIST": 64}, {"pool": 64})):
+            with self.subTest(env=env, **kwargs):
+                with self.env(**env):
+                    scans, _hits = self._scans(layers=("memory",), k=3, fusion="cos",
+                                               **kwargs)
+                self.assertEqual(scans, (0, 1, 1))
+
+
+class SwitchTest(IndexCase):
+    """KB_LAYER_SHORTLIST: off, another size, or ignored."""
+
+    def test_the_size_read_from_the_environment(self):
+        for raw, expected in (("0", 0), ("1", 1), ("50", 50), ("200", 200),
+                              ("4096", 4096), ("99999", 4096), (" 64 ", 64),
+                              ("", 200), ("off", 200), ("-1", 200), ("2.5", 200)):
+            with self.subTest(raw=raw):
+                with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": raw}):
+                    self.assertEqual(_kbindex.layer_shortlist(), expected)
+
+    def test_zero_turns_the_shortlist_off(self):
+        case = dict(query_vector=self.queries[1], layers=("memory",), k=5,
+                    fusion="cos", statuses=None)
+        with self.env(KB_LAYER_SHORTLIST=0):
+            trace = self.trace(self.v3)
+            off = _kbindex.search(self.v3, **case)
+            self.assertEqual(trace.scans(), (1, 0, 0))
+            self.assertEqual(trace.count(LAYER_SQL), 1, "still inside the layer")
+        self.assertEqual(off, _kbindex.search(self.v2, **case))
+
+    def test_a_value_that_is_no_size_leaves_the_shortlist_on(self):
+        for raw in ("", "off", "-1"):
+            with self.subTest(raw=raw):
+                with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": raw}):
+                    trace = self.trace(self.v3)
+                    _kbindex.search(self.v3, query_vector=self.queries[1],
+                                    layers=("wiki",), k=3)
+                    self.assertEqual(trace.scans(), (0, 1, 1))
+
+
+class UnchangedTest(IndexCase):
+    """Everything that is not a single-layer search on layout 3."""
+
+    def test_several_layers_and_all_layers_do_not_use_the_bits(self):
+        for layers in (None, ("wiki", "memory"), ("memory", "wiki", "raw")):
+            for fusion in FUSIONS:
+                with self.subTest(layers=layers, fusion=fusion):
+                    case = dict(query_vector=self.queries[2], layers=layers, k=8,
+                                fusion=fusion, query_text="alpha golf", min_cos=0.1)
+                    trace = self.trace(self.v3)
+                    got = _kbindex.search(self.v3, **case)
+                    self.assertEqual(trace.scans(), (1, 0, 0))
+                    self.assertEqual(trace.count(LAYER_SQL), 0)
+                    self.assertTrue(got)
+                    self.assertEqual(got, _kbindex.search(self.v2, **case))
+                    self.assertEqual(got, legacy.legacy_search(self.v1, **case))
+
+    def test_a_layout_2_index_is_searched_as_before_also_where_bits_would_fit(self):
+        """64 dimensions could carry bits; this table has none, and the search
+        must not ask for them."""
+        for case in self._cases():
+            with self.subTest(**case):
+                trace = self.trace(self.v2)
+                got = _kbindex.search(self.v2, query_vector=self.queries[3], **case)
+                self.assertEqual(trace.scans(), (1, 0, 0))
+                self.assertEqual(trace.count(LAYER_SQL), 1)
+                layer = case["layers"][0]
+                if case["fusion"] == "cos" and not case["query_text"]:
+                    nearest = [(c, p) for c, _h, p in
+                               _ranked(self.docs, self.queries[3], layer)[:20]]
+                    status = {d["path"]: d["status"] for d in self.docs}
+                    expected = [p for c, p in nearest
+                                if status[p] == "current" and c >= case["min_cos"]]
+                    self.assertEqual([h["path"] for h in got], expected[:case["k"]])
+
+    def test_a_layout_1_index_is_searched_as_v0_41_0_searched_it(self):
+        for case in self._cases():
+            with self.subTest(**case):
+                trace = self.trace(self.v1)
+                got = _kbindex.search(self.v1, query_vector=self.queries[3], **case)
+                self.assertEqual(trace.scans(), (1, 0, 0))
+                self.assertEqual(trace.count(LAYER_SQL), 0)
+                self.assertEqual(
+                    got, legacy.legacy_search(self.v1, query_vector=self.queries[3], **case))
+
+    def test_the_knob_does_nothing_on_an_older_layout(self):
+        case = dict(query_vector=self.queries[4], layers=("memory",), k=5, fusion="cos")
+        for conn in (self.v1, self.v2):
+            plain = _kbindex.search(conn, **case)
+            for raw in ("0", "5", "4096"):
+                with self.subTest(layout=_kbindex.vec_layout(conn), raw=raw):
+                    with self.env(KB_LAYER_SHORTLIST=raw):
+                        self.assertEqual(_kbindex.search(conn, **case), plain)
+
+
+class TieOrderTest(EnvCase):
+    """Documents at exactly the same distance: the same vector stored twice.
+
+    The float scan returns them in the order sqlite-vec has them. The
+    shortlist returns them in the order of the bit scan, which on the same
+    table is the same order, and the sort on exact distance keeps it."""
+
+    def setUp(self):
+        super().setUp()
+        rng = random.Random(3)
+        base = [[rng.gauss(0.0, 1.0) for _ in range(DIM)] for _ in range(12)]
+        self.docs = []
+        for n in range(48):
+            # Four copies of each of 12 vectors, interleaved.
+            self.docs.append({
+                "path": f"memory/m{n:02d}.md", "layer": "memory", "status": "current",
+                "body": "copy", "vector": base[n % 12], "file_hash": f"m{n}",
+                "title": f"m {n}", "created": "2026-06-01"})
+        self.conn = _index(3, self.docs)
+        self.addCleanup(self.conn.close)
+        self.queries = [[v + rng.gauss(0.0, 0.3) for v in base[i]] for i in (0, 5, 11)]
+
+    def test_duplicates_come_in_the_order_of_the_exact_search(self):
+        for query in self.queries:
+            # 6 and 10 cut a group of four copies in two; 4 and 20 do not.
+            for pool in (4, 6, 10, 20):
+                with self.subTest(pool=pool):
+                    case = dict(query_vector=query, layers=("memory",), k=pool,
+                                fusion="cos", pool=pool)
+                    trace = self.trace(self.conn)
+                    got = _kbindex.search(self.conn, **case)
+                    self.assertEqual(trace.scans(), (0, 1, 1))
+                    with self.env(KB_LAYER_SHORTLIST=0):
+                        exact = _kbindex.search(self.conn, **case)
+                    self.assertEqual([h["cos"] for h in got], [h["cos"] for h in exact])
+                    self.assertEqual([h["path"] for h in got], [h["path"] for h in exact])
+                    self.assertEqual(len({h["cos"] for h in got[:4]}), 1,
+                                     "vacuous: the first four are not copies")
+
+
+class MemoTest(IndexCase):
+    """SearchMemo keeps the shortlisted rows as it keeps the scanned ones."""
+
+    def test_a_memo_returns_the_same_rows_and_reads_nothing_twice(self):
+        for fusion in FUSIONS:
+            with self.subTest(fusion=fusion):
+                case = dict(query_vector=self.queries[0], k=3, fusion=fusion,
+                            query_text="alpha golf")
+                plain = [_kbindex.search(self.v3, layers=(layer,), **case)
+                         for layer in ("wiki", "memory")]
+                memo = _kbindex.SearchMemo(self.v3)
+                trace = self.trace(self.v3)
+                shared = [_kbindex.search(self.v3, layers=(layer,), memo=memo, **case)
+                          for layer in ("wiki", "memory")]
+                self.assertEqual(shared, plain)
+                self.assertEqual(trace.scans(), (0, 2, 2), "one shortlist per layer")
+                trace.clear()
+                again = [_kbindex.search(self.v3, layers=(layer,), memo=memo, **case)
+                         for layer in ("wiki", "memory")]
+                self.assertEqual(again, plain)
+                self.assertEqual(trace.scans(), (0, 0, 0))
+
+    def test_a_memo_never_answers_for_another_shortlist_or_pool(self):
+        case = dict(query_vector=self.queries[0], layers=("memory",), k=3, fusion="cos")
+        memo = _kbindex.SearchMemo(self.v3)
+        trace = self.trace(self.v3)
+        _kbindex.search(self.v3, memo=memo, **case)
+        self.assertEqual(trace.scans(), (0, 1, 1))
+        trace.clear()
+        with self.env(KB_LAYER_SHORTLIST=64):
+            _kbindex.search(self.v3, memo=memo, **case)
+        self.assertEqual(trace.scans(), (0, 1, 1), "another shortlist: asked again")
+        trace.clear()
+        with self.env(KB_LAYER_SHORTLIST=0):
+            _kbindex.search(self.v3, memo=memo, **case)
+        self.assertEqual(trace.scans(), (1, 0, 0), "off: the float scan, not memo rows")
+        trace.clear()
+        _kbindex.search(self.v3, memo=memo, pool=30, **case)
+        self.assertEqual(trace.scans(), (0, 1, 1), "another pool: asked again")
+
+
+class HotPathTest(unittest.TestCase):
+    """The prompt hook imports _kbindex: it stays stdlib plus the extension."""
+
+    def test_the_module_imports_neither_numpy_nor_the_sqlite_vec_package_to_search(self):
+        import subprocess
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import _kbindex\n"
+            "conn = _kbindex.connect(':memory:')\n"
+            "_kbindex.ensure_schema(conn, dim=8, embed_id='t')\n"
+            "for n in range(30):\n"
+            "    _kbindex.upsert(conn, path=f'm{n}.md', layer='memory', status='current',\n"
+            "                    body='x', vector=[1.0, n - 15.0, 0.5, -n, 2.0, 1.0, -1.0, n * 0.1],\n"
+            "                    file_hash=str(n))\n"
+            "trace = []\n"
+            "conn.set_trace_callback(trace.append)\n"
+            "hits = _kbindex.search(conn, query_vector=[1.0] * 8, layers=('memory',), k=3)\n"
+            "print(_kbindex.vec_layout(conn), len(hits),\n"
+            "      sum('embedding_bit MATCH' in s for s in trace),\n"
+            "      'numpy' in sys.modules, 'sqlite_vec' in sys.modules)\n"
+        )
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.stdout.split(), ["3", "3", "1", "False", "False"], done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

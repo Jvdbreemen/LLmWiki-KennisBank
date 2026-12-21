@@ -11,17 +11,26 @@ block wiki_hits() and memory_hits() must return exactly what they return
 outside it (order, score, cos, fts), for every fusion mode and with or without
 query text. Speed is then a matter of counting connections opened on
 kb-index.db and KNN statements run. Per prompt that was 3 and 2. It is 1 and,
-depending on the layout of the index (see tests/test_vec_layout.py):
+depending on the layout of the index (see tests/test_vec_layout.py and
+tests/test_bit_layout.py):
 
-  - layout 2, vectors stored per layer: 2 KNN, each inside one layer's
-    partition and for a pool of 20;
+  - layout 3, a bit vector next to every float vector: 2 KNN over the bits,
+    each inside one layer's partition, each followed by one statement that
+    reads the exact distance of the shortlisted documents; no scan of the
+    float vectors at all;
+  - layout 2, vectors stored per layer: 2 KNN over the floats, each inside
+    one layer's partition and for a pool of 20;
   - layout 1, an index from before that: 1 KNN over every layer, shared by
     both searches.
 
-Every test class runs on both layouts; the ``...OldLayoutTest`` classes are
-the same tests on an index built from the frozen v0.41.0 statements.
+Every test class runs on all three layouts. The base classes are layout 2 as
+commit 95fbfd4 made it, the ``...OldLayoutTest`` classes layout 1 as v0.41.0
+made it (both from the frozen statements in tests/_legacy_index.py), and the
+``...BitLayoutTest`` classes the layout the module under test makes.
 
-Real index, fake 4-dim vectors, no embedding model.
+Real index, fake vectors, no embedding model. The vectors have 8 dimensions
+because layout 3 needs a multiple of 8; the last four are zero, so every
+cosine is that of the first four.
 """
 from __future__ import annotations
 
@@ -44,13 +53,16 @@ if str(SCRIPTS_DIR) not in sys.path:
 import _kbindex  # noqa: E402
 from tests import _legacy_index as legacy  # noqa: E402
 
-DIM = 4
+DIM = 8
+PAD = [0.0] * 4
 EMBED_ID = "ollama:test"
-QUERY = [0.9, 0.3, 0.2, 0.1]
+QUERY = [0.9, 0.3, 0.2, 0.1] + PAD
 PROMPT = "retrieval hook question about the index"
 # Needles for the statement trace. Chosen from the fixed part of each
 # statement: Python before 3.11 traces the SQL without its bound values.
-KNN_SQL = "FROM vec_docs WHERE embedding MATCH"
+KNN_SQL = "FROM vec_docs WHERE embedding MATCH"        # a scan of float vectors
+BIT_SQL = "FROM vec_docs WHERE embedding_bit MATCH"    # a scan of bit vectors
+RESCORE_SQL = "vec_distance_L2(embedding"              # exact distances by doc_id
 LAYER_SQL = "AND layer ="
 META_SQL = "FROM meta WHERE key"
 COUNT_SQL = "count(*) FROM docs"
@@ -74,6 +86,8 @@ MEMORY_DOCS = [
     ("m-far", [0.1, 0.0, 0.1, 0.95], "retrieval of something else entirely"),
     ("m-off", [-0.3, 0.9, 0.1, 0.0], "unrelated"),
 ]
+WIKI_DOCS = [(stem, vector + PAD, body) for stem, vector, body in WIKI_DOCS]
+MEMORY_DOCS = [(stem, vector + PAD, body) for stem, vector, body in MEMORY_DOCS]
 
 
 def _load_script(filename: str, name: str):
@@ -121,7 +135,13 @@ class IndexSpy:
 
     @property
     def knn(self) -> int:
-        return self.count(KNN_SQL)
+        """Candidate statements: a KNN over float vectors or over bit vectors."""
+        return self.count(KNN_SQL) + self.count(BIT_SQL)
+
+    @property
+    def scans(self) -> tuple:
+        """(float KNN, bit KNN, exact distances read) statements."""
+        return (self.count(KNN_SQL), self.count(BIT_SQL), self.count(RESCORE_SQL))
 
     def watch(self):
         return patch.object(sqlite3, "connect", self.connect)
@@ -136,6 +156,8 @@ class VaultCase(unittest.TestCase):
     KNN_SHARED = 2      # one scan per layer, each inside its partition
     COUNTS_SHARED = 0   # the corpus size is not needed for a single layer
     COUNTS_APART = 0
+    #: (float KNN, bit KNN, exact distances read) of that same pair.
+    SCANS_SHARED = (2, 0, 0)
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kb-shared-"))
@@ -145,7 +167,8 @@ class VaultCase(unittest.TestCase):
         (self.vault / "09-memory").mkdir()
         self._vault_env = patch.dict(os.environ, {"KENNISBANK_VAULT": str(self.vault)})
         self._vault_env.start()
-        for key in ("KB_MEMORY_FTS", "KB_RANK_COUPLING", "KB_MEMORY_THRESHOLD"):
+        for key in ("KB_MEMORY_FTS", "KB_RANK_COUPLING", "KB_MEMORY_THRESHOLD",
+                    "KB_LAYER_POOL", "KB_LAYER_SHORTLIST"):
             os.environ.pop(key, None)
 
         conn = _kbindex.connect()
@@ -206,8 +229,14 @@ class SearchMemoTest(unittest.TestCase):
     LAYOUT = 2
     KNN_SHARED = 2
     COUNTS_SHARED = 0
+    SCANS_SHARED = (2, 0, 0)
 
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("KB_MEMORY_FTS", "KB_LAYER_POOL", "KB_LAYER_SHORTLIST"):
+            os.environ.pop(key, None)
         self.conn = _kbindex.connect(":memory:")
         upsert = legacy.make_index(self.conn, self.LAYOUT, DIM, EMBED_ID)
         _kbindex.set_unit_norm(self.conn, True)
@@ -226,7 +255,11 @@ class SearchMemoTest(unittest.TestCase):
         self.conn.close()
 
     def _knn(self) -> int:
-        return sum(1 for s in self.statements if KNN_SQL in s)
+        return sum(1 for s in self.statements if KNN_SQL in s or BIT_SQL in s)
+
+    def _scans(self) -> tuple:
+        return tuple(sum(1 for s in self.statements if needle in s)
+                     for needle in (KNN_SQL, BIT_SQL, RESCORE_SQL))
 
     def _pair(self, memo=None, vector=QUERY, text="retrieval hook",
               fusion="minmax", wiki_k=3, memory_k=3):
@@ -258,10 +291,12 @@ class SearchMemoTest(unittest.TestCase):
         self._pair(memo=memo)
         # Layout 1: both searches ask the same question of every layer, 1 KNN.
         # Layout 2: each asks its own layer, 2 KNN, and no corpus count at all.
+        # Layout 3: the same two, over the bits, each with its exact distances.
         self.assertEqual(self._knn(), self.KNN_SHARED)
+        self.assertEqual(self._scans(), self.SCANS_SHARED)
         self.assertEqual(
             sum(1 for s in self.statements if LAYER_SQL in s),
-            2 if self.LAYOUT == 2 else 0)
+            2 if self.LAYOUT >= 2 else 0)
         self.assertEqual(
             sum(1 for s in self.statements if COUNT_SQL in s), self.COUNTS_SHARED)
         self.assertEqual(
@@ -269,7 +304,7 @@ class SearchMemoTest(unittest.TestCase):
             "search() reads one stamp, unit_norm, and reads it once")
         self.statements.clear()
         self._pair(memo=memo)
-        self.assertEqual(self._knn(), 0, "the same pair again scans nothing")
+        self.assertEqual(self._scans(), (0, 0, 0), "the same pair again scans nothing")
 
     def test_another_pool_size_runs_its_own_knn(self):
         """The pool depends on k. A memo never answers a LIMIT it did not run."""
@@ -281,7 +316,7 @@ class SearchMemoTest(unittest.TestCase):
         self.assertEqual(self._knn(), 2)
 
     def test_another_query_vector_is_never_answered_from_the_memo(self):
-        other = [0.0, 0.1, 0.2, 0.9]
+        other = [0.0, 0.1, 0.2, 0.9] + PAD
         memo = _kbindex.SearchMemo(self.conn)
         self._pair(memo=memo, fusion="cos", text="")
         self.assertEqual(self._pair(memo=memo, vector=other, fusion="cos", text=""),
@@ -365,8 +400,9 @@ class SharedIndexTest(VaultCase):
                 self.assertTrue(self.kb.index_is_gated())
                 self._hits(PROMPT, "minmax")
         self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED))
-        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT == 2 else 0,
-                         "on layout 2 every KNN stays inside one layer")
+        self.assertEqual(spy.scans, self.SCANS_SHARED)
+        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT >= 2 else 0,
+                         "from layout 2 on every KNN stays inside one layer")
         # Two stamps, embed_id and unit_norm, each read once.
         self.assertEqual((spy.count(META_SQL), spy.count(COUNT_SQL)),
                          (2, self.COUNTS_SHARED))
@@ -611,7 +647,8 @@ class HookSingleScanTest(VaultCase):
         self.assertIn("KennisBank-geheugen", ctx)
         self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED),
                          "connections opened on kb-index.db, KNN statements run")
-        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT == 2 else 0)
+        self.assertEqual(spy.scans, self.SCANS_SHARED)
+        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT >= 2 else 0)
 
     def test_hook_does_not_load_kb_recall_a_second_time(self):
         loads: list = []
@@ -754,6 +791,17 @@ class _OldLayout:
     KNN_SHARED = 1
     COUNTS_SHARED = 1
     COUNTS_APART = 2
+    SCANS_SHARED = (1, 0, 0)
+
+
+class _BitLayout:
+    """The same tests on an index of layout 3, the one the module under test
+    makes. Each search takes its candidates from the bit vectors of its layer
+    and reads the exact distance of those: no float vector is scanned."""
+
+    LAYOUT = 3
+    KNN_SHARED = 2
+    SCANS_SHARED = (0, 2, 2)
 
 
 class SearchMemoOldLayoutTest(_OldLayout, SearchMemoTest):
@@ -766,6 +814,42 @@ class SharedIndexOldLayoutTest(_OldLayout, SharedIndexTest):
 
 class HookSingleScanOldLayoutTest(_OldLayout, HookSingleScanTest):
     pass
+
+
+class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
+    pass
+
+
+class SharedIndexBitLayoutTest(_BitLayout, SharedIndexTest):
+
+    def test_the_hits_are_those_of_the_same_index_with_the_shortlist_off(self):
+        """And with it off the float vectors of each layer are scanned again,
+        still on the one connection."""
+        for fusion in ("rrf", "cos", "minmax"):
+            for text in ("", PROMPT):
+                with self.subTest(fusion=fusion, text=text):
+                    on = self._shared_hits(text, fusion)
+                    self.assertTrue(on[0] and on[1])
+                    with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": "0"}):
+                        self.assertEqual(self._shared_hits(text, fusion), on)
+        spy = IndexSpy()
+        with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": "0"}), spy.watch():
+            self._shared_hits(PROMPT, "minmax")
+        self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
+
+
+class HookSingleScanBitLayoutTest(_BitLayout, HookSingleScanTest):
+
+    def test_hook_with_the_shortlist_off_scans_the_floats_and_says_the_same(self):
+        with self._env():
+            expected = self._context(self._run_hook())
+        spy = IndexSpy()
+        with self._env(KB_LAYER_SHORTLIST="0"), spy.watch():
+            ctx = self._context(self._run_hook())
+        self.assertIn("KennisBank-wiki", ctx)
+        self.assertIn("KennisBank-geheugen", ctx)
+        self.assertEqual(ctx, expected)
+        self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
 
 if __name__ == "__main__":

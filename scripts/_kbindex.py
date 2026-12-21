@@ -773,9 +773,9 @@ def _minmax(values: dict) -> dict:
     return {k: (v - lo) / (hi - lo) for k, v in values.items()}
 
 
-#: Candidate pool of a single-layer search on a layout 2 index: the nearest
-#: documents of the layer, this many. Both the vector arm and the lexical arm
-#: are cut at it.
+#: Candidate pool of a single-layer search on an index of layout 2 or 3: the
+#: nearest documents of the layer, this many. Both the vector arm and the
+#: lexical arm are cut at it.
 #:
 #: The pool decides more than cost. "minmax" scales every score between the
 #: best and the worst candidate, and "rrf" ranks within it, so another pool is
@@ -816,13 +816,44 @@ def _single_layer(layers) -> "str | None":
     return name if isinstance(name, str) else None
 
 
+#: How many documents of a layer a single-layer search on a layout 3 index
+#: takes by their bits before it reads an exact distance (see _knn_shortlist).
+#:
+#: Measured before this was built, on 1553 labelled questions against a real
+#: index of 619 wiki and 12,210 memory documents at 2560 dimensions: with 200
+#: the five best hits were those of the exact search on every question, and
+#: the farthest any of the exact three best stood in the order of the bits was
+#: place 43 (wiki) and 59 (memory). It is a margin on a measurement, not a
+#: guarantee: see the limit in _knn_shortlist.
+#:
+#: ``KB_LAYER_SHORTLIST`` in the environment sets another size, and 0 turns
+#: the shortlist off, so that every single-layer search scans the floats of
+#: its layer again, as on layout 2.
+LAYER_SHORTLIST = 200
+
+
+def layer_shortlist() -> int:
+    """The shortlist size in force: LAYER_SHORTLIST, or ``KB_LAYER_SHORTLIST``
+    when that is a whole number of 0 or more (0 = no shortlist). Never above
+    what one sqlite-vec KNN can return."""
+    size = LAYER_SHORTLIST
+    raw = os.environ.get("KB_LAYER_SHORTLIST", "")
+    if raw.strip():
+        try:
+            if int(raw) >= 0:
+                size = int(raw)
+        except ValueError:
+            pass  # not a number: the default
+    return min(size, VEC0_MAX_K)
+
+
 def _knn(conn: sqlite3.Connection, blob: bytes, pool: int,
          layer: "str | None" = None) -> list:
     """The vector arm: brute-force vec0 KNN, (doc_id, L2 distance) rows.
 
-    With ``layer`` the scan stays inside that layer's partition (layout 2
-    only: an older table has no such column). Without it every stored vector
-    is read, on either layout.
+    With ``layer`` the scan stays inside that layer's partition (layout 2 and
+    up: an older table has no such column). Without it every stored vector
+    is read, on any layout.
     """
     if layer is None:
         return conn.execute(
@@ -833,6 +864,53 @@ def _knn(conn: sqlite3.Connection, blob: bytes, pool: int,
         "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
         "AND layer = ? ORDER BY distance LIMIT ?",
         (blob, layer, pool)).fetchall()
+
+
+def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
+                   layer: str, shortlist: int) -> list:
+    """The vector arm of one layer on a layout 3 index, without reading every
+    float vector of it: (doc_id, L2 distance) rows, the same shape, the same
+    distances and the same order as _knn(conn, blob, pool, layer).
+
+    Two statements:
+
+      1. the ``shortlist`` documents of the layer whose bit vector is nearest
+         to the bits of the query (Hamming distance; sqlite-vec scans 1 bit
+         per dimension instead of a float, 32 times less to read);
+      2. the exact distance of those documents, from their float vectors, by
+         doc_id. This is the same function over the same stored floats as the
+         KNN's own ``distance``, so a document has the same distance to the
+         last bit whichever way it was found.
+
+    The nearest ``pool`` of them are returned. Among equal distances the
+    order of statement 1 is kept. For copies of one vector, the tie that
+    occurs in practice, that is the order in which the float scan returns
+    them (equal bits, so both scans leave them in stored order). Two
+    DIFFERENT vectors at exactly the same float32 distance come in the order
+    of their bits instead, which need not be the float scan's.
+
+    THE LIMIT. A document can only be returned when it is in the shortlist. A
+    document that is near the query but whose bits differ from the query's in
+    more places than those of ``shortlist`` other documents of the layer is
+    not found, and the pool is filled with the next ones. With the pool at 20
+    and the shortlist at 200 that takes a document among the 20 nearest by
+    distance that is not among the 200 nearest by bits. The caller must not
+    ask for a pool larger than the shortlist: search() falls back to _knn
+    then.
+    """
+    ids = [row[0] for row in conn.execute(
+        "SELECT doc_id FROM vec_docs WHERE embedding_bit MATCH vec_quantize_binary(?) "
+        "AND layer = ? ORDER BY distance LIMIT ?", (blob, layer, shortlist))]
+    if not ids:
+        return []
+    # The ids are integers out of the index itself, so they are written into
+    # the statement: 200 bound parameters would buy nothing.
+    place = {doc_id: n for n, doc_id in enumerate(ids)}
+    rows = conn.execute(
+        "SELECT doc_id, vec_distance_L2(embedding, ?) FROM vec_docs "
+        f"WHERE doc_id IN ({','.join(str(int(i)) for i in ids)})", (blob,)).fetchall()
+    rows.sort(key=lambda row: (row[1], place[row[0]]))
+    return rows[:pool]
 
 
 class SearchMemo:
@@ -846,15 +924,15 @@ class SearchMemo:
     What that saves depends on the layout of the index. On layout 1 the KNN
     has no layer filter, so the wiki search and the memory search ask the very
     same question and the second one skips the scan (the expensive part: every
-    stored vector is read). On layout 2 each layer has a scan of its own, a
-    small one, and the memo saves the repeated stamps and any repeated search.
+    stored vector is read). On layout 2 and 3 each layer has a scan of its
+    own, and the memo saves the repeated stamps and any repeated search.
 
     The result cannot differ from a search without a memo, by construction:
 
-      - KNN rows are kept per (query blob, pool, layer). The pool is the LIMIT,
-        and it depends on k; a search with another k, another query vector or
-        another layer runs its own KNN and never reads rows of a query it did
-        not ask.
+      - KNN rows are kept per (query blob, pool, layer, shortlist). The pool is
+        the LIMIT, and it depends on k; a search with another k, another query
+        vector, another layer or another shortlist size (0 for the float scan)
+        runs its own KNN and never reads rows of a query it did not ask.
       - The memo holds its connection and search() refuses a memo of another
         one, so rows of one database never answer a query on another.
 
@@ -884,10 +962,15 @@ class SearchMemo:
             self._meta[key] = meta_get(self.conn, key)
         return self._meta[key]
 
-    def knn(self, blob: bytes, pool: int, layer: "str | None" = None) -> list:
-        key = (blob, pool, layer)
+    def knn(self, blob: bytes, pool: int, layer: "str | None" = None,
+            shortlist: int = 0) -> list:
+        """The vector arm's rows: the float scan, or with ``shortlist`` the
+        bit shortlist of that size (see _knn_shortlist)."""
+        key = (blob, pool, layer, shortlist)
         if key not in self._knn:
-            self._knn[key] = _knn(self.conn, blob, pool, layer)
+            self._knn[key] = (
+                _knn_shortlist(self.conn, blob, pool, layer, shortlist) if shortlist
+                else _knn(self.conn, blob, pool, layer))
         return self._knn[key]
 
 
@@ -928,14 +1011,23 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     unit_norm flag and the KNN rows. None, the default, runs every statement
     itself. The rows returned are the same either way.
 
-    ONE layer or several. On an index of layout 2 (vectors stored per layer,
-    see SCHEMA_VERSION) a search that names exactly one layer stays inside it:
+    ONE layer or several. On an index of layout 2 or 3 (vectors stored per
+    layer, see SCHEMA_VERSION) a search that names exactly one layer stays
+    inside it:
 
       - the KNN reads that layer's partition only, and takes layer_pool(k)
         candidates from it (``pool`` overrides the number): 20 for every k up
         to 20, and never fewer than k. A pool over the whole corpus is no
         longer needed to keep a small layer from being crowded out by a large
         one (TASK-10): nothing else is in the scan.
+      - on layout 3 those candidates come from the bit vectors: the
+        layer_shortlist() documents (200) nearest by bits, of which the exact
+        distance is then read, and the nearest of those fill the pool (see
+        _knn_shortlist, and the limit described there). The hits are those of
+        the float scan whenever the pool's true candidates are among those
+        200. A pool larger than the shortlist is never cut down to it: the
+        search then scans the floats of the layer, as on layout 2, and so it
+        does with ``KB_LAYER_SHORTLIST=0``.
       - the lexical arm is restricted to the same layer. Its LIMIT is the
         pool, and a pool this small, taken over every layer, could hold no
         document of the requested layer at all.
@@ -943,7 +1035,8 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         documents only; a caller whose layer mixes statuses passes a ``pool``
         that covers the layer (see _experience.experience_hits).
 
-    What that changes in the RESULT of a single-layer search on layout 2:
+    What that changes in the RESULT of a single-layer search on layout 2
+    and 3, compared with layout 1:
 
       - fusion "cos" without a lexical arm (the memory block of the prompt
         hook): nothing. Same documents, same order, same scores.
@@ -963,16 +1056,18 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
 
     A search over several layers, over all of them (``layers=None``), or on an
     index of layout 1 runs what it always ran: one KNN over every stored
-    vector, a pool over the whole corpus, layers sorted out afterwards.
-    ``pool`` is ignored there. On layout 1 the result is exactly the old one.
-    On layout 2 it is too, except between documents at exactly the same
-    distance (duplicate vectors): sqlite-vec promises no order among those and
-    returns them in another order from a partitioned table, so two duplicates
-    can swap places and at the cut one can take the place of the other.
+    float vector, a pool over the whole corpus, layers sorted out afterwards.
+    ``pool`` is ignored there, and the bits are not used. On layout 1 the
+    result is exactly the old one. On layout 2 and 3 it is too, except between
+    documents at exactly the same distance (duplicate vectors): sqlite-vec
+    promises no order among those and returns them in another order from a
+    partitioned table, so two duplicates can swap places and at the cut one
+    can take the place of the other.
     """
     if memo is not None and memo.conn is not conn:
         raise ValueError("SearchMemo belongs to another connection")
     layer = _single_layer(layers)
+    layout = 0
     if layer is not None:
         layout = vec_layout(conn) if memo is None else memo.layout()
         if layout < 2:
@@ -989,8 +1084,17 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         # Never below k: a smaller pool would return fewer hits than asked.
         limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
-    vec_rows = (_knn(conn, blob, limit, layer) if memo is None
-                else memo.knn(blob, limit, layer))
+    # The bits only where they can fill the whole pool: one layer, a table
+    # that has them, and a pool no larger than the shortlist.
+    shortlist = layer_shortlist() if (layer is not None and layout >= 3) else 0
+    if limit > shortlist:
+        shortlist = 0
+    if memo is not None:
+        vec_rows = memo.knn(blob, limit, layer, shortlist)
+    elif shortlist:
+        vec_rows = _knn_shortlist(conn, blob, limit, layer, shortlist)
+    else:
+        vec_rows = _knn(conn, blob, limit, layer)
     vec_ranking = [r[0] for r in vec_rows]
     cos_by_id = {r[0]: _cosine_from_l2(r[1]) for r in vec_rows}
     rankings = [vec_ranking]
@@ -1005,8 +1109,8 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # and not the threshold. Numbers and method: TASK-128 and
     # docs/research/embedding-model-sweep-2026-08.md.
     #
-    # KB_MEMORY_FTS=1 turns the arm back on for re-measurement. On a layout 2
-    # index that is the per-layer arm (the pool's best keyword matches of the
+    # KB_MEMORY_FTS=1 turns the arm back on for re-measurement. On an index of
+    # layout 2 or 3 that is the per-layer arm (the pool's best keyword matches of the
     # memory layer), not the arm TASK-128 measured: repeat that measurement on
     # an index of layout 1.
     #
