@@ -482,7 +482,13 @@ class LexicalArmTest(unittest.TestCase):
     """The lexical arm of a single-layer search looks in that layer."""
 
     def setUp(self):
-        os.environ.pop("KB_MEMORY_FTS", None)
+        # Hermetic: a pool or a lexical switch left in the caller's
+        # environment must not decide what these tests see.
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("KB_MEMORY_FTS", "KB_LAYER_POOL"):
+            os.environ.pop(key, None)
         docs = []
         # Memories that match the query words far better than the article does.
         for n in range(60):

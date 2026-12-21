@@ -927,7 +927,9 @@ class OtherReadersTest(unittest.TestCase):
 
     def test_a_point_read_and_an_unconstrained_knn_still_work(self):
         """The SQL of atlas/sidecar/sources.py and of _maintenance's neighbour
-        search, unchanged: no layer in the statement, every layer in the answer."""
+        search, unchanged: no layer in the statement, every layer in the answer.
+        The statements are retyped here, not run through those modules (the
+        sidecar needs fastapi, which the test interpreter may not have)."""
         blob = _kbindex._serialize(_kbindex.unit(_vector(0)))
         rows = self.conn.execute(
             "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
@@ -941,6 +943,14 @@ class OtherReadersTest(unittest.TestCase):
         stored = self.conn.execute(
             "SELECT embedding FROM vec_docs WHERE doc_id = ?", (doc_id,)).fetchone()[0]
         self.assertEqual(bytes(stored), self.truth[path][2])
+        # The third shape there (sources.py, memory links): the stored blob
+        # goes straight back in as the query of an unconstrained KNN.
+        near = self.conn.execute(
+            "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
+            "ORDER BY distance LIMIT 20", (stored,)).fetchall()
+        self.assertEqual(len(near), 20)
+        # At distance 0, next to the article that has the same vector.
+        self.assertIn(doc_id, {r[0] for r in near if r[1] < 1e-6})
 
 
 if __name__ == "__main__":
