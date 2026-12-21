@@ -11,7 +11,18 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import _experience as exp  # noqa: E402
+import _kbindex  # noqa: E402
 import _source_ref as source_ref  # noqa: E402
+
+
+# 8 dimensions, the last four zero: a multiple of 8, so that the index is of
+# the layout a new index gets (see test_the_fixture_is_the_layout_...). The
+# zeros change no distance and no cosine.
+DIM = 8
+
+
+def _v(*xs) -> list:
+    return [float(x) for x in xs] + [0.0] * (DIM - len(xs))
 
 
 class ExperienceRecallContractTest(unittest.TestCase):
@@ -21,7 +32,7 @@ class ExperienceRecallContractTest(unittest.TestCase):
         self.conn = exp.connect(Path(self.tmp.name) / "experience.db")
         self.addCleanup(self.conn.close)
         exp.ensure_schema(self.conn)
-        exp.ensure_recall_schema(self.conn, dim=4, embed_id="fake:4")
+        exp.ensure_recall_schema(self.conn, dim=DIM, embed_id="fake:8")
         source = Path(self.tmp.name) / "01-raw" / "transcripts" / "recall.md"
         source.parent.mkdir(parents=True)
         text = "good evidence\nbad evidence\nresolved evidence\n"
@@ -37,11 +48,11 @@ class ExperienceRecallContractTest(unittest.TestCase):
                 Path(self.tmp.name), "01-raw/transcripts/recall.md",
                 start=start, end=start + len(passage), chunk_id=name)
         for eid, state, status, vector, lesson, refs in (
-            ("good", "success", "validated", [1, 0, 0, 0],
+            ("good", "success", "validated", _v(1, 0, 0, 0),
              "Use a bounded timeout", ([self.source_refs["good"]], ["out-good"])),
-            ("bad", "failure", "validated", [0, 1, 0, 0],
+            ("bad", "failure", "validated", _v(0, 1, 0, 0),
              "Avoid graph-community scene priors", ([self.source_refs["bad"]], ["out-bad"])),
-            ("guess", "unknown", "candidate", [1, 0, 0, 0],
+            ("guess", "unknown", "candidate", _v(1, 0, 0, 0),
              "Retry everything", ([], [])),
         ):
             if refs[1]:
@@ -77,9 +88,17 @@ class ExperienceRecallContractTest(unittest.TestCase):
             reason="reviewed fixture", content_hash=record["content_hash"])
         exp.transition(self.conn, eid, "validated", vault=Path(self.tmp.name))
 
+    def test_the_fixture_is_the_layout_a_new_index_gets(self):
+        """The consumers of the index are tested on the layout a new index
+        gets (3: stored per layer, a bit vector next to every float vector).
+        With fewer dimensions than a multiple of 8 this fixture would quietly
+        be a layout 2 index, and layout 3 would have no test here."""
+        self.assertEqual(_kbindex.vec_layout(self.conn), _kbindex.SCHEMA_VERSION)
+        self.assertEqual(_kbindex.wanted_layout(self.conn), _kbindex.SCHEMA_VERSION)
+
     def test_default_recall_returns_validated_only(self):
         hits = exp.experience_hits(
-            self.conn, query_vector=[1, 0, 0, 0], query_text="bounded timeout", k=5)
+            self.conn, query_vector=_v(1, 0, 0, 0), query_text="bounded timeout", k=5)
         self.assertEqual([h["experience_id"] for h in hits], ["good"])
         self.assertTrue(all(h["status"] == "validated" for h in hits))
 
@@ -93,20 +112,20 @@ class ExperienceRecallContractTest(unittest.TestCase):
                                lesson=f"Unreviewed idea {n}", source_refs=[],
                                outcome_refs=[])
             exp.index_experience(self.conn, f"draft-{n}",
-                                 vector=[0.9, 0.1, 0.0005 * n, 0.0])
-        hits = exp.experience_hits(self.conn, query_vector=[0.9, 0.1, 0.0, 0.0], k=3)
+                                 vector=_v(0.9, 0.1, 0.0005 * n, 0.0))
+        hits = exp.experience_hits(self.conn, query_vector=_v(0.9, 0.1, 0.0, 0.0), k=3)
         self.assertEqual([h["experience_id"] for h in hits], ["good"])
 
     def test_diagnostic_mode_can_show_candidate_with_status_label(self):
         hits = exp.experience_hits(
-            self.conn, query_vector=[1, 0, 0, 0], query_text="retry everything", k=5,
+            self.conn, query_vector=_v(1, 0, 0, 0), query_text="retry everything", k=5,
             statuses=("candidate",))
         self.assertEqual(hits[0]["experience_id"], "guess")
         self.assertEqual(hits[0]["status"], "candidate")
 
     def test_failure_advisory_requires_validated_failure_and_evidence(self):
         warning = exp.failure_advisory(
-            self.conn, query_vector=[0, 1, 0, 0],
+            self.conn, query_vector=_v(0, 1, 0, 0),
             query_text="restore graph community scene prior", min_score=0.0)
         self.assertEqual(warning["experience_id"], "bad")
         self.assertEqual(warning["outcome_state"], "failure")
@@ -116,7 +135,7 @@ class ExperienceRecallContractTest(unittest.TestCase):
 
     def test_unrelated_or_candidate_match_produces_no_warning(self):
         self.assertIsNone(exp.failure_advisory(
-            self.conn, query_vector=[0, 0, 1, 0], query_text="unrelated", min_score=0.8))
+            self.conn, query_vector=_v(0, 0, 1, 0), query_text="unrelated", min_score=0.8))
 
     def test_failure_advisory_default_is_the_calibrated_constant(self):
         import inspect
@@ -137,10 +156,10 @@ class ExperienceRecallContractTest(unittest.TestCase):
             lesson=lesson, source_refs=[self.source_refs["resolved"]],
             outcome_refs=["resolved-outcome"], attempt_state="failure",
             resolution_state="fix_validated")
-        exp.index_experience(self.conn, "resolved-dead-end", vector=[1.0, 0.0, 0.0, 0.0])
+        exp.index_experience(self.conn, "resolved-dead-end", vector=_v(1.0, 0.0, 0.0, 0.0))
 
         warning = exp.failure_advisory(
-            self.conn, query_vector=[1.0, 0.0, 0.0, 0.0],
+            self.conn, query_vector=_v(1.0, 0.0, 0.0, 0.0),
             query_text="rollback failure", min_score=0.8)
 
         self.assertIsNotNone(warning)

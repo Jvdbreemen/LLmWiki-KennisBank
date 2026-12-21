@@ -33,8 +33,15 @@ except Exception:
     HAS_VEC = False
 
 
+#: 8 dimensions, zeros after the ones given: a multiple of 8, so that the
+#: index is of the layout a new index gets (see
+#: test_the_fixture_is_the_layout_...). The zeros change no distance and no
+#: cosine.
+DIM = 8
+
+
 def _vec(*xs):
-    return [float(x) for x in xs]
+    return [float(x) for x in xs] + [0.0] * (DIM - len(xs))
 
 
 @unittest.skipUnless(HAS_VEC, "sqlite-vec is not installed")
@@ -69,6 +76,19 @@ class IndexNeighbourTest(unittest.TestCase):
                                "volatility": "state", "created": "2026-01-01",
                                "valid_from": "2026-01-01", "status": "current"})
         conn.close()
+
+    def test_the_fixture_is_the_layout_a_new_index_gets(self):
+        """The consumers of the index are tested on the layout a new index
+        gets (3: stored per layer, a bit vector next to every float vector).
+        With fewer dimensions than a multiple of 8 this fixture would quietly
+        be a layout 2 index, and layout 3 would have no test here."""
+        self._build_index({"a": _vec(1, 0, 0), "b": _vec(0.99, 0.141, 0)})
+        conn = _kbindex.connect(self.tmp / ".claude" / "kb-index.db")
+        try:
+            self.assertEqual(_kbindex.vec_layout(conn), _kbindex.SCHEMA_VERSION)
+            self.assertEqual(_kbindex.wanted_layout(conn), _kbindex.SCHEMA_VERSION)
+        finally:
+            conn.close()
 
     # -- the shortcut agrees with the long way ------------------------------
     def test_the_index_finds_the_same_pairs_as_brute_force(self):
