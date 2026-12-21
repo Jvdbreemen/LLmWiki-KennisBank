@@ -827,16 +827,32 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         documents only; a caller whose layer mixes statuses passes a ``pool``
         that covers the layer (see _experience.experience_hits).
 
-    The documents found are the nearest of the layer either way, and with
-    fusion "cos" the scores are the same as before. With "minmax" and "rrf"
-    the score is relative to the pool, which is now that layer's pool: the
-    best hit of the layer scores as the best hit, where before a nearer
-    document of another layer could set the scale.
+    What that changes in the RESULT of a single-layer search on layout 2:
+
+      - fusion "cos" without a lexical arm (the memory block of the prompt
+        hook): nothing. Same documents, same order, same scores.
+      - "minmax" and "rrf": the score is relative to the pool, which is now
+        that layer's pool. The best hit of the layer scores as the best hit,
+        where before a nearer document of another layer could set the scale;
+        a document outside the pool gets no vector credit at all.
+      - any fusion WITH a lexical arm: only the pool's best keyword matches of
+        the layer are keyword hits (and pass ``min_cos`` on their words),
+        where before up to 4096 matches of every layer were. A keyword hit
+        outside the vector pool has no cosine (``cos`` is None).
+      - "cos" with a lexical arm (``KB_WIKI_FUSION=cos``, or ``KB_MEMORY_FTS=1``
+        with "cos"): such a hit is scored at the lowest cosine in the pool.
+        That was a low number when the pool was the corpus; in a pool of 20 it
+        is the cosine of the 20th nearest document, a high number that says
+        nothing about the hit. Use "cos" without a lexical arm.
 
     A search over several layers, over all of them (``layers=None``), or on an
-    index of layout 1 is exactly what it was: one KNN over every stored
+    index of layout 1 runs what it always ran: one KNN over every stored
     vector, a pool over the whole corpus, layers sorted out afterwards.
-    ``pool`` is ignored there.
+    ``pool`` is ignored there. On layout 1 the result is exactly the old one.
+    On layout 2 it is too, except between documents at exactly the same
+    distance (duplicate vectors): sqlite-vec promises no order among those and
+    returns them in another order from a partitioned table, so two duplicates
+    can swap places and at the cut one can take the place of the other.
     """
     if memo is not None and memo.conn is not conn:
         raise ValueError("SearchMemo belongs to another connection")
@@ -873,7 +889,10 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # and not the threshold. Numbers and method: TASK-128 and
     # docs/research/embedding-model-sweep-2026-08.md.
     #
-    # KB_MEMORY_FTS=1 restores the old behaviour for re-measurement.
+    # KB_MEMORY_FTS=1 turns the arm back on for re-measurement. On a layout 2
+    # index that is the per-layer arm (the pool's best keyword matches of the
+    # memory layer), not the arm TASK-128 measured: repeat that measurement on
+    # an index of layout 1.
     #
     # The test is the one v0.41.0 had, on both layouts: exactly the layer
     # memory, named once.
@@ -903,6 +922,8 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         # Een-armige relevantie: de cosinus IS de score. FTS-treffers zonder
         # vectorafstand (kan alleen buiten de memory-laag) krijgen de laagste
         # poolcosinus, zodat ze meedoen zonder de gradient te vervalsen.
+        # (In a per-layer pool of 20 that lowest cosine is a high number: see
+        # the docstring, "cos" with a lexical arm.)
         fused = dict(sorted(
             ((doc_id, cos_by_id.get(doc_id)) for doc_id in
              dict.fromkeys(vec_ranking + sorted(fts_ids))),

@@ -9,10 +9,11 @@ else is unchanged, and these tests say what "unchanged" means:
     returned, statement for statement (reference: the frozen v0.41.0 search in
     tests/_legacy_index.py);
   - a search over several layers, or over all of them, returns the same on
-    both layouts;
+    both layouts, except that documents at exactly the same distance may swap
+    places;
   - a single-layer search returns exactly the nearest documents of that layer
-    (reference: brute force in Python), and for fusion "cos" exactly what the
-    old code returned;
+    (reference: brute force in Python), and for fusion "cos" without a lexical
+    arm exactly what the old code returned;
   - a small layer can no longer be starved, not by a larger layer and not by
     the 4096 cap of sqlite-vec;
   - the lexical arm of a single-layer search cannot be crowded out by another
@@ -239,6 +240,44 @@ class SeveralLayersTest(IndexCase):
                             hits += len(expected)
         self.assertGreater(hits, 300)
 
+    def test_documents_at_exactly_the_same_distance_may_swap_places(self):
+        """What "the old result" does not cover. sqlite-vec promises no order
+        among vectors at exactly the same distance, and it returns them in
+        another order from a partitioned table. A wiki article and a memory
+        with the same embedding (duplicate memories exist until the
+        maintenance pass removes them) can therefore swap places, and at the
+        cut one can take the place of the other. Scores and cosines stay what
+        they were."""
+        wiki = [d for d in self.docs if d["layer"] == "wiki"][:10]
+        twins = [dict(d, path=f"memory/twin{n:02d}.md", layer="memory",
+                      file_hash=f"t{n}", title="twin") for n, d in enumerate(wiki)]
+        same = {t["path"]: d["path"] for t, d in zip(twins, wiki)}
+        docs = self.docs + twins
+        random.Random(3).shuffle(docs)
+        old, new = _index(1, docs), _index(2, docs)
+        self.addCleanup(old.close)
+        self.addCleanup(new.close)
+        swapped = compared = 0
+        for query in [d["vector"] for d in wiki] + self.queries:
+            for fusion in FUSIONS:
+                for k in (1, 3, 5):
+                    case = dict(query_vector=query, k=k, layers=("wiki", "memory"),
+                                fusion=fusion)
+                    before = legacy.legacy_search(old, **case)
+                    after = _kbindex.search(new, **case)
+                    with self.subTest(fusion=fusion, k=k):
+                        self.assertEqual(_kbindex.search(old, **case), before,
+                                         "layout 1 is the old result, ties included")
+                        self.assertEqual([(r["score"], r["cos"]) for r in after],
+                                         [(r["score"], r["cos"]) for r in before])
+                        self.assertEqual([same.get(r["path"], r["path"]) for r in after],
+                                         [same.get(r["path"], r["path"]) for r in before])
+                    swapped += after != before
+                    compared += 1
+        self.assertGreater(swapped, 0, "the fixture never showed a swap: has sqlite-vec "
+                                       "started to order equal distances?")
+        self.assertLess(swapped, compared)
+
     def test_it_runs_one_knn_over_every_layer_with_the_old_pool(self):
         trace = Trace(self.new)
         self.addCleanup(self.new.set_trace_callback, None)
@@ -276,9 +315,11 @@ class OneLayerTest(IndexCase):
                             self.assertEqual(row["layer"], layer)
                             self.assertEqual(row["score"], row["cos"])
 
-    def test_cos_fusion_returns_what_the_old_code_returned(self):
-        """The memory block of the prompt hook (fusion "cos"): same documents,
-        same order, same score, with and without the relevance floor."""
+    def test_cos_fusion_without_a_lexical_arm_returns_what_the_old_code_returned(self):
+        """The memory block of the prompt hook (fusion "cos", no query text or
+        the memory layer, which has no lexical arm): same documents, same
+        order, same score, with and without the relevance floor. WITH a
+        lexical arm this does not hold, see LexicalArmTest."""
         for layer in ("wiki", "memory"):
             for query in self.queries:
                 for min_cos in (0.0, 0.45):
@@ -553,6 +594,52 @@ class LexicalArmTest(unittest.TestCase):
                                  min_cos=0.99999999)
         self.assertEqual(len(passed), 20)
         self.assertEqual([r["path"] for r in passed if not r["fts"]], ["wiki/weak.md"])
+
+    def test_cos_fusion_with_a_lexical_arm_is_not_what_the_old_code_returned(self):
+        """Known limit, pinned so that nobody reads the number as a cosine.
+
+        A keyword hit outside the vector pool has no cosine, and "cos" scores
+        it at the lowest cosine IN the pool. The old pool was the whole corpus,
+        so the article was in it and scored its real cosine. In a pool of 20
+        it is not, and the lowest cosine of the 20 nearest articles is a high
+        number: the hook would print 0.98 for an article that points the
+        other way. "cos" is for a search without a lexical arm."""
+        old = _index(1, self.docs)
+        self.addCleanup(old.close)
+        case = dict(query_vector=self.query, query_text=self.text, k=3,
+                    layers=("wiki",), fusion="cos", min_cos=0.99999)
+        nearest = _brute_force(self.docs, self.query, "wiki", 31)
+        real = dict(nearest)["wiki/lexical.md"]
+        self.assertLess(real, -0.9, "premise: the article points away from the query")
+        before = legacy.legacy_search(old, **case)
+        self.assertEqual([r["path"] for r in before], ["wiki/lexical.md"])
+        self.assertAlmostEqual(before[0]["cos"], real, places=5)
+        self.assertEqual(before[0]["score"], before[0]["cos"])
+        self.assertEqual(_kbindex.search(old, **case), before, "layout 1: unchanged")
+        after = _kbindex.search(self.new, **case)
+        self.assertEqual([r["path"] for r in after], ["wiki/lexical.md"])
+        self.assertIsNone(after[0]["cos"])
+        self.assertAlmostEqual(after[0]["score"], nearest[19][1], places=5,
+                               msg="the cosine of the 20th nearest article")
+        self.assertGreater(after[0]["score"], 0.98)
+
+    def test_kb_memory_fts_on_layout_2_is_not_the_arm_that_was_measured(self):
+        """KB_MEMORY_FTS=1 exists to re-run the measurement that took the
+        lexical arm off the memory layer (TASK-128). On layout 2 it turns on
+        the per-layer arm: the pool's best keyword matches of the memory layer,
+        where the measured one ranked up to 4096 matches of every layer. The
+        results differ, so such a re-run needs an index of layout 1."""
+        old = _index(1, self.docs)
+        self.addCleanup(old.close)
+        case = dict(query_vector=self.query, query_text=self.text, k=30,
+                    layers=("memory",), fusion="rrf")
+        with patch.dict(os.environ, {"KB_MEMORY_FTS": "1"}):
+            before = legacy.legacy_search(old, **case)
+            self.assertEqual(_kbindex.search(old, **case), before, "layout 1: unchanged")
+            after = _kbindex.search(self.new, **case)
+        self.assertEqual(sum(r["fts"] for r in before), 30)
+        self.assertEqual(sum(r["fts"] for r in after), 30)
+        self.assertNotEqual([r["score"] for r in after], [r["score"] for r in before])
 
     def test_a_layer_given_twice_keeps_its_lexical_arm_as_before(self):
         """v0.41.0 dropped the lexical arm for ``layers == ("memory",)`` and for
