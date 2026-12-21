@@ -922,9 +922,11 @@ def _knn(conn: sqlite3.Connection, blob: bytes, pool: int,
 
 def _layer_slots(conn: sqlite3.Connection, layer: str) -> int:
     """How many vectors the layer's part of a layout 2 or 3 vector table has
-    room for: its documents, rounded up to whole chunks (and more than that
-    after many deletions, until the freed places are used again). 0 for a
-    layer without vectors, and 0 when it cannot be read.
+    room for: its documents, rounded up to whole chunks. After deletions it
+    can be more: sqlite-vec 0.1.9 drops a chunk that is left empty, and a
+    place freed in a chunk that still holds vectors stays counted (seen: 10
+    vectors left of 100 gave 32). 0 for a layer without vectors, and 0 when
+    it cannot be read.
 
     This is what a scan of the layer walks through, so it is the size that
     decides between the scan and the shortlist (SHORTLIST_MIN_LAYER).
@@ -960,10 +962,21 @@ def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
       1. the ``shortlist`` documents of the layer whose bit vector is nearest
          to the bits of the query (Hamming distance; sqlite-vec scans 1 bit
          per dimension instead of a float, 32 times less to read);
-      2. the exact distance of those documents, from their float vectors, by
-         doc_id. This is the same function over the same stored floats as the
-         KNN's own ``distance``, so a document has the same distance to the
-         last bit whichever way it was found.
+      2. the exact distance of those documents, from their float vectors.
+         This is the same function over the same stored floats as the KNN's
+         own ``distance``, so a document has the same distance to the last
+         bit whichever way it was found.
+
+    Statement 2 is not 200 lookups. sqlite-vec answers ``doc_id IN (...)``
+    by walking the ids of the whole table, every layer of it (query plan
+    ``SCAN vec_docs VIRTUAL TABLE INDEX 0:1``), and reads the float vector
+    only of the ids in the list. That walk is a fixed part of every
+    shortlisted search and grows with the index, not with the layer: about
+    12 ms on 12,829 documents. It is one reason a small layer is scanned
+    instead (SHORTLIST_MIN_LAYER). Neither ``AND layer = ?`` (same plan) nor
+    200 statements with ``doc_id = ?``, which sqlite-vec does answer as a
+    lookup, was faster on that index: 58 and 64 ms against 55 ms for the
+    same 200 documents, medians of 41 queries on a busy machine.
 
     The nearest ``pool`` of them are returned.
 

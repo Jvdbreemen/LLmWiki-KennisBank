@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Half an upgrade fails open both ways: a hook next to a `kb-recall.py` from before `shared_index` runs the blocks on
   connections of their own, and a `kb-recall.py` next to a `_kbindex.py` from before `SearchMemo` shares the
   connection without a memo.
-  Tests: `tests/test_recall_shared_index.py` (109, every class on layouts 1, 2 and 3): equal hits (order, score, cos,
+  Tests: `tests/test_recall_shared_index.py` (112, every class on layouts 1, 2 and 3): equal hits (order, score, cos,
   fts) for rrf, cos and minmax, with and without query text and with `KB_MEMORY_FTS=1`; 1 connection per hook call
   where the old code measured 3 in the same test; `memory_recall` off runs no memory search; a missing index, an index
   of another embed model and an ungated index behave as before; another thread never gets the shared connection; both
@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sqlite-vec stores the wiki vectors and the memory vectors in chunks of their own. And a second vector column,
   `embedding_bit bit[N]`: the sign of every dimension, derived by sqlite-vec itself (`vec_quantize_binary`) in the
   statement that stores the float vector, so the two cannot drift apart. The floats stay on disk as they were; the
-  bits are what a search for one layer reads first (two entries down). `_kbindex.ensure_schema` creates the table and
-  stamps `meta.schema_version`; `_kbindex.upsert` files each vector under its layer, with its bits;
+  bits are what a search for one large layer reads first (two entries down). `_kbindex.ensure_schema` creates the table
+  and stamps `meta.schema_version`; `_kbindex.upsert` files each vector under its layer, with its bits;
   `_kbindex.vec_layout(conn)` tells the layouts apart (3, 2 or 1) from the table definition itself (not from the
   stamp, which can disagree with a table that older code made), and `_kbindex.wanted_layout(conn)` says which layout
   the table of this file should have.
@@ -51,8 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses to quantise such a vector (`_kbindex.layout_for(dim)`). A search for one layer scans the floats of that
   layer there.
   An index made by an older version keeps working as it is, for reading and for writing. `kb-experience-index.db`,
-  which shares `ensure_schema`, keeps its old table, also across a rebuild: `build-experience-index.py` copies the
-  existing file before it refills it. Only a projection built where no file exists gets the new layout.
+  which shares `ensure_schema`, is not migrated: it keeps its table until it is rebuilt. A rebuild
+  (`rebuild-experience.py`) writes a new file and puts it in the place of the old one, so a rebuilt projection has the
+  new layout (checked: a projection made by the v0.41.0 scripts, layout 1, is of layout 3 after one rebuild with
+  vectors of 8 dimensions). Its searches pass `pool=4096` and scan the floats of their layer on every layout.
   `build-kb-index.py` migrates an index it keeps (same embed model, normalised vectors) with
   `_kbindex.migrate_vec_layout`, from layout 1 and from layout 2: in place, in one transaction, before the embed probe
   and without the embed backend, because the vectors are copied byte for byte inside the file and the bits are derived
@@ -66,8 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that of the source and every bit vector equal to its quantised float (12,829 of 12,829). The file does not grow: it
   is 173.8 MB before and after, of which 152.7 MB is in use on layout 3 (173.8 MB on layout 1, 152.8 MB on layout 2).
   The bits are 320 bytes per document, 4.1 MB in all, and the small chunks leave less room unused than chunks of 1024
-  did; the freed pages stay in the file. The page cache of the migrating connection is raised to 64 MiB for the
-  duration: with SQLite's default of 2 MB the copy to layout 2 took 215 s.
+  did; the freed pages stay in the file. **While it runs the migration needs room of its own:** measured once in
+  review on a copy of that size, a write-ahead log of up to 138 MB next to the 174 MB index and 158 MB of SQLite
+  temporary files in the temp directory, for 6 to 12 s. The page cache of the migrating connection is raised to
+  64 MiB for the duration: with SQLite's default of 2 MB the copy to layout 2 took 215 s.
   **There is no way back** other than a rebuild, and the migration starts by itself at the first index run after the
   upgrade (session start launches one).
   **Older code against a migrated index** (a rollback of the tooling after the migration, a second checkout of an
@@ -77,11 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reading, searching and deleting with the older code keep working. The index then falls behind until the current
   version runs again, so do not run v0.41.0 tooling against a migrated vault. What older code cannot do is leave a
   float vector without bits, or with the bits of an earlier version of the document; that is why the bits are a column
-  of the same table and not a table of their own. Tested with the upsert of v0.41.0 inside the current builder, not
-  with a v0.41.0 checkout.
+  of the same table and not a table of their own. Run with the scripts of v0.41.0 themselves (`build-kb-index.py` of
+  e88c722, whose `scripts/` are those of the v0.41.0 tag) on a small vault with fake vectors of 8 dimensions that the
+  current builder had migrated: the old index run stopped with that message, the index was afterwards what it was
+  before that run (documents, vectors, bits, stamp), and the next run of the current builder indexed the two
+  documents the old one could not.
   On layout 2 the insert of v0.41.0 names no layer, succeeds, and leaves the vector in a partition of its own, where a
   search for one layer never looks. Every index run looks for such vectors (`_kbindex.misfiled_vectors`, one scan of
-  ids and layers, 145 ms on 12,829 vectors, no vector read) and files them under the layer of their document
+  ids and layers, no vector read: 145 ms on 12,829 vectors on layout 2, and on layout 3 172 to 195 ms here and 156 to
+  270 ms in review, on a busy machine and off the prompt path) and files them under the layer of their document
   (`_kbindex.repair_vec_layers`, one transaction, byte for byte); the migration from layout 2 to 3 files them as well,
   and when that migration fails the repair runs in its place.
   **The write-ahead log after the migration.** The migration writes the whole vector table through the log. SQLite
@@ -95,7 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PASS on layout 3, and on layout 2 when the dimension cannot carry bits; WARN with the remedy on layout 1 and on a
   layout 2 index that waits for its bits (a migration that has not run yet, or keeps failing); WARN when vectors are
   filed outside the layer of their document.
-  Tests: `tests/test_bit_layout.py` (49) and `tests/test_vec_layout.py` (47), with fixtures of layout 1 and layout 2
+  Tests: `tests/test_bit_layout.py` (57) and `tests/test_vec_layout.py` (47), with fixtures of layout 1 and layout 2
   built from the frozen statements of v0.41.0 and of the layout 2 code in `tests/_legacy_index.py`;
   `tests/test_doctor_index_layout.py` (10) runs the doctor block itself.
 
@@ -112,7 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on layout 1. Where the candidates of that pool come from on layout 3 is the next entry; this one is about the pool.
   **What stays the same:** an index of layout 1 runs the statements it always ran and returns the same rows
   (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`). The memory block of the prompt hook (fusion
-  `cos`, no lexical arm) returns the same documents, order and scores on layout 2. A search over several layers or
+  `cos`, no lexical arm) returns the same documents, order and scores on layout 2. On layout 3, which is what an index
+  of 2560 dimensions migrates to, a large layer takes its candidates from the bit vectors: read the next entry with
+  this one. A search over several layers or
   over all of them (`kb-mcp`, `kb-presearch`, `kb-ask`) runs the old statement on every layout and returns the old
   result, except between documents at exactly the same distance: sqlite-vec returns duplicate vectors in another
   order from a partitioned table, so two duplicates can swap places and at the cut one can take the other's place.
@@ -154,47 +164,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Tests: `tests/test_layer_search.py` (36); `tests/test_recall_shared_index.py` runs every class on every layout;
   `tests/test_experience_recall.py` (+1).
 
-- **On index layout 3 a search for one layer takes its candidates from the bit vectors.**
-  `_kbindex.search` with exactly one layer no longer reads every float vector of that layer. It runs two statements
-  (`_kbindex._knn_shortlist`): the 200 documents of the layer nearest by bits (Hamming distance over `embedding_bit`,
-  the query quantised in SQL), then the exact distance of those 200 from their float vectors, by id. The nearest 20 of
-  them, the pool of the entry above, go on as before: lexical arm, fusion, relevance floor on the cosine, status
-  filter. No weight or threshold was changed. `SearchMemo` keeps the rows per layer and shortlist size.
-  `_kbindex.LAYER_SHORTLIST` is 200. **`KB_LAYER_SHORTLIST=0` turns the shortlist off:** every search for one layer
-  then scans the floats of its layer, as on layout 2. A positive number sets another size, up to 4096; anything else
-  is ignored.
-  **When the float scan still runs.** A pool larger than the shortlist is never cut down to it (`KB_LAYER_POOL=4096`,
-  the `pool=4096` that `_experience.experience_hits` passes, a k above the shortlist). A pool in which two documents
-  are at exactly the same distance, or its last one and the first one left out, is read from the float scan, because
-  the order among those is sqlite-vec's own and does not follow from the distances. A search over several layers or
-  over all of them (`kb-mcp`, `kb-presearch`, `kb-ask`, atlas) and every search on layout 1 or 2 run what they ran.
+- **On index layout 3 a search for one large layer takes its candidates from the bit vectors.**
+  `_kbindex.search` with exactly one layer no longer reads every float vector of that layer when the layer is large.
+  It runs two statements (`_kbindex._knn_shortlist`): the 200 documents of the layer nearest by bits (Hamming distance
+  over `embedding_bit`, the query quantised in SQL), then the exact distance of those 200 from their float vectors.
+  The nearest 20 of them, the pool of the entry above, go on as before: lexical arm, fusion, relevance floor on the
+  cosine, status filter. No weight or threshold was changed. `SearchMemo` keeps the rows per layer and shortlist size,
+  and the size of every layer it was asked about. `_kbindex.LAYER_SHORTLIST` is 200.
+  **Only in the setting it was measured in.** `search()` takes the shortlist when all three of the following hold.
+  When one does not, it scans the floats of the layer, as on layout 2, and the result is that of the scan.
+  - **The vectors have 2560 dimensions or more** (`SHORTLIST_MIN_DIM`). How well the bits follow the order of the
+    floats depends on the dimension, and the 200 was measured at 2560 only. With the real vectors cut to their first n
+    dimensions and normalised again (a stand-in for a shorter model, not a measurement of one), 306 questions on the
+    memory layer: the three nearest were all among the 200 nearest by bits for 306 questions at 2560 dimensions (the
+    farthest at place 52) and at 1536 (place 193), for 305 at 1024, 302 at 768, 282 at 512 and 221 at 256; the five
+    nearest for 306, 305, 298, 293, 253 and 160. An index of a model with fewer dimensions is still of layout 3 and
+    keeps its bits; its searches scan the floats.
+  - **The layer has room for more than 2000 vectors** (`SHORTLIST_MIN_LAYER`). The shortlist has a fixed cost (200
+    exact distances, read by a pass over the ids of the whole table), and below about 2000 documents scanning the
+    floats of the layer is faster, and exact. One search in a fresh process, median of 10, on the 12,829 real vectors
+    filed as layers of several sizes, shortlist against scan, on a busy machine: 619 documents 32 against 18 ms, 1000
+    37 against 27, 1500 38 against 37, 2000 42 against 46, 2500 46 against 56, 3000 46 against 67. The size is read
+    from sqlite-vec's own chunk table (`_kbindex._layer_slots`: the documents of the layer rounded up to chunks of
+    16; 0.1 to 0.2 ms, once per layer in a `SearchMemo`), because `docs` has no index on the layer and counting there
+    took 5 to 8 ms. That table is internal to sqlite-vec (pinned in `requirements.txt`): when it cannot be read the
+    search scans the floats.
+  - **The shortlist is at least ten times the pool** (`SHORTLIST_PER_POOL`), as 200 is to the pool of 20. A larger
+    pool reaches farther down the order of the bits than the shortlist goes: on the real index, 102 questions on the
+    memory layer, the shortlist of 200 held the whole exact pool of 20 for 96 questions, of 50 for 61, of 100 for 10
+    and of 200 for none. So more than 20 hits from one layer, `KB_LAYER_POOL` above 20 and the `pool=4096` that
+    `_experience.experience_hits` passes all scan the floats, and so do `scripts/dev/rerank-ceiling.py` and
+    `rank-factors.py`, which ask the memory layer for 50 hits.
+
+  **`KB_LAYER_SHORTLIST=0` turns the shortlist off:** every search for one layer then scans the floats of its layer.
+  A positive number sets another size, up to 4096, and with it the largest pool it serves: a tenth of it, so 400
+  serves a pool of 40 and a size below 200 serves no default search. Anything else is ignored.
+  **When the float scan still runs,** next to those three: a pool in which two documents are at exactly the same
+  distance, or its last one and the first one left out, is read from the float scan, because the order among those is
+  sqlite-vec's own and does not follow from the distances. A search over several layers or over all of them
+  (`kb-mcp`, `kb-presearch`, `kb-ask`, atlas) and every search on layout 1 or 2 run what they ran.
   **The result** is that of the float scan (ids, order, cosine, score) whenever the pool's true candidates are among
   the 200 nearest by bits. **When one of them is not, it is not found,** and the pool is filled with the next nearest.
   Replayed on a migrated copy of a real index (619 wiki and 12,210 memory documents, 2560 dimensions) with cached
-  query vectors, nothing embedded, pool 20, shortlist 200:
-  - 1553 labelled eval questions (329 wiki, 1224 memory), each against both layers: the three and the five nearest
-    were those of the float scan for every question on both layers. The whole pool of 20 was identical on the wiki
-    layer for 329 of 329 and 1220 of 1224 questions, and on the memory layer for 325 of 329 and 1180 of 1224. Two
-    pools held a tie and were answered by the float scan.
-  - 80 document titles as queries: on the wiki layer the pool was identical for all 80. On the memory layer the pool
-    was identical for 75, the five nearest for 78 and the three nearest for 79: one of the three nearest stood at
-    place 216 by bits and was not found.
-  - The shortlist that would have held every exact pool of 20: 300 on the wiki layer; on the memory layer 800 for the
-    questions (400 held 1217 of 1224) and 400 for the titles.
+  query vectors, nothing embedded, pool 20, shortlist 200, on the memory layer (the wiki layer of that index is below
+  2000 documents and is scanned):
+  - 1553 labelled eval questions (329 wiki, 1224 memory): the three and the five nearest were those of the float scan
+    for every question. The whole pool of 20 was identical for 325 of 329 and 1180 of 1224.
+  - 80 document titles as queries: the pool was identical for 75, the five nearest for 78 and the three nearest for
+    79: one of the three nearest stood at place 216 by bits and was not found.
+  - The shortlist that would have held every exact pool of 20: 800 for the questions (400 held 1217 of 1224) and 400
+    for the titles.
+  - With the three conditions in place, `search()` as shipped against `KB_LAYER_SHORTLIST=0` on that copy, for every
+    eighth memory question (153), every second wiki question (165) and the 80 titles: the same hits for all of them,
+    on the memory layer (fusion `cos`, 3 hits, floor 0.45, through the bits) and on the wiki layer (`minmax`, 3 and 5
+    hits, scanned).
+
   What a differing pool does. The memory block of the prompt hook (fusion `cos`, three hits, no lexical arm) depends
-  on the three nearest only. The wiki block (fusion `minmax`) scales its scores between the best and the worst of the
-  pool, so a pool whose last member differs shifts every score of that query a little, and its lexical arm can then
-  order the hits differently. No `kb-eval.py` run was done on this: it needs the embed backend.
+  on the three nearest only. A layer searched with fusion `minmax` scales its scores between the best and the worst
+  of the pool, so a pool whose last member differs shifts every score of that query a little, and its lexical arm can
+  then order the hits differently; that applies to a wiki layer of more than 2000 documents, which no measurement
+  here covers. No `kb-eval.py` run was done on this: it needs the embed backend.
   **Measured:** one search for one layer in a fresh process, the connection opened and vec0 loaded before the clock
   starts, 10 stored vectors as queries, the configurations interleaved, a firmware build running, so indicative only.
-  Memory layer: 314 ms median (279-335) on layout 2, 68 ms (57-89) on layout 3. Wiki layer: 30 ms (27-38) on layout 2,
-  34 ms (31-50) on layout 3. So the gain is in the large layer. The wiki layer gains nothing: reading 200 exact
-  distances by id costs about what scanning its 619 vectors costs, and with the shortlist off the layout 3 table scans
-  that layer in 21 ms (19-29). A shortlist of 400 took 104 ms (96-123) on the memory layer and one of 800 took 162 ms
-  (133-191).
-  Tests: `tests/test_bit_shortlist.py` (30), with a fixture built against the shortlist (the nearest neighbour outside a
-  shortlist that is too small, and found by one that is large enough); `tests/test_recall_shared_index.py` counts,
-  per layout, the connections and the scans of one prompt.
+  Memory layer: 314 ms median (279-335) on layout 2, 68 ms (57-89) on layout 3 through the bits. A shortlist of 400
+  took 104 ms (96-123) on the memory layer and one of 800 took 162 ms (133-191). The wiki layer of 619 documents is
+  scanned: 30 ms (27-38) on layout 2 and 21 ms (19-29) on layout 3, where the shortlist took 34 ms (31-50) before the
+  size condition was added. A later run with the three conditions in place, on a busier machine: memory layer 94 ms
+  (72-106) against 379 ms (346-427) with `KB_LAYER_SHORTLIST=0`; wiki layer 28 ms (23-44) against 27 ms (25-30), the
+  same statement both times.
+  Tests: `tests/test_bit_shortlist.py` (43): a fixture built against the shortlist (the nearest neighbour outside a
+  shortlist that is too small, and found by one that is large enough), every condition on both sides of its
+  boundary, and a 2560-dimensional index of 2050 and 60 documents that is searched with the constants as shipped.
+  `tests/test_recall_shared_index.py` counts, per layout, the connections and the scans of one prompt, with the
+  conditions lifted and as shipped. `tests/test_kb_recall.py`, `test_experience_recall.py` and
+  `test_index_neighbours.py` build their index at 8 dimensions, so that the consumers run on a layout 3 table.
 
 ### Fixed
 
