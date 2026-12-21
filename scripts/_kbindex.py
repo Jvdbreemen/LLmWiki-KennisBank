@@ -511,6 +511,56 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
             "seconds": time.monotonic() - started}
 
 
+def misfiled_vectors(conn: sqlite3.Connection) -> list:
+    """[(doc_id, layer)] for every vector of a layout 2 table that is not
+    filed under the layer of its document; ``layer`` is where it belongs.
+
+    upsert() cannot cause this. Code from before layout 2 can: its insert
+    names no layer, succeeds on a layout 2 table, and leaves the vector in a
+    partition of its own (NULL). A search over every layer still reads it; a
+    search for one layer, which is what the prompt hook runs, never does. It
+    happens when the tooling is rolled back after the migration, when an older
+    checkout runs against the same vault, or when an old builder is still
+    writing while the migration commits.
+
+    One scan of the vector table's ids and layers, no vector is read: measured
+    145 ms on 12,829 vectors, the same at 64 and at 512 dimensions. For the
+    index run, not for the prompt.
+    """
+    if vec_layout(conn) < 2:
+        return []
+    return conn.execute(
+        "SELECT v.doc_id, d.layer FROM vec_docs v "
+        "JOIN docs d ON d.doc_id = v.doc_id "
+        "WHERE v.layer IS NOT d.layer ORDER BY v.doc_id").fetchall()
+
+
+def repair_vec_layers(conn: sqlite3.Connection) -> int:
+    """File every misfiled vector under the layer of its document; returns how
+    many were moved (see misfiled_vectors).
+
+    A partition key cannot be updated in place, so each vector is taken out
+    and put back, byte for byte, in one transaction: all of them or none.
+    """
+    rows = misfiled_vectors(conn)
+    if not rows:
+        return 0
+    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for doc_id, layer in rows:
+            blob = bytes(conn.execute(
+                "SELECT embedding FROM vec_docs WHERE doc_id = ?", (doc_id,)).fetchone()[0])
+            conn.execute("DELETE FROM vec_docs WHERE doc_id = ?", (doc_id,))
+            conn.execute("INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
+                         (doc_id, layer, blob))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return len(rows)
+
+
 def fts_expr(query_text: str) -> str:
     """FTS5 MATCH-expressie uit vrije tekst. Leeg = niets te zoeken.
 

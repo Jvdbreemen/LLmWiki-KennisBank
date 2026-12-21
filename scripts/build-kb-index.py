@@ -128,6 +128,21 @@ def _collect():
     return items
 
 
+def _repair_layers(conn) -> None:
+    """Put vectors back that older code wrote into a layout 2 index without
+    their layer. Reported, never fatal: the run goes on either way."""
+    try:
+        moved = _kbindex.repair_vec_layers(conn)
+    except Exception as e:
+        print(f"kb-index: vectoren buiten hun laag niet teruggezet "
+              f"({type(e).__name__}: {e}); volgende run opnieuw", file=sys.stderr)
+        return
+    if moved:
+        print(f"kb-index: {moved} vector(en) stond(en) niet onder de laag van het "
+              f"document (geschreven door een oudere versie) en zijn teruggezet; "
+              f"een zoekopdracht op een laag zag ze niet", file=sys.stderr)
+
+
 def _migrate_layout(conn) -> None:
     """Bring an index that is kept to the current vector-table layout.
 
@@ -140,9 +155,21 @@ def _migrate_layout(conn) -> None:
 
     A failure is reported and is not fatal. The old layout stays fully usable,
     search just reads every layer's vectors as it always did.
+
+    An index that IS layout 2 is checked for vectors that older code wrote
+    into it without their layer (_kbindex.misfiled_vectors): a search for one
+    layer cannot see those, and nothing else would put them back, because the
+    hash of such a document matches and the run skips it.
     """
     try:
-        if _kbindex.vec_layout(conn) != 1:
+        layout = _kbindex.vec_layout(conn)
+    except Exception:
+        return
+    if layout >= 2:
+        _repair_layers(conn)
+        return
+    try:
+        if layout != 1:
             return
         total = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
         print(f"kb-index: vectortabel naar indeling {_kbindex.SCHEMA_VERSION} "

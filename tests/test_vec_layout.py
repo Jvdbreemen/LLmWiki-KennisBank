@@ -28,7 +28,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -422,6 +422,129 @@ class MigrationTest(unittest.TestCase):
             reader.close()
 
 
+class MisfiledVectorTest(unittest.TestCase):
+    """A layout 2 index that older code wrote into.
+
+    The upsert of v0.41.0 names no layer. On a layout 2 table that insert
+    succeeds and the vector lands in a partition of its own (NULL), where a
+    search for one layer never looks. That happens when the tooling is rolled
+    back after the migration, when a second checkout of an older version runs
+    against the vault, or when an old builder is still running while the
+    migration commits. The next index run puts such vectors back."""
+
+    def setUp(self):
+        self.conn = _kbindex.connect(":memory:")
+        _kbindex.ensure_schema(self.conn, dim=DIM, embed_id=EMBED_ID)
+        _kbindex.set_unit_norm(self.conn, True)
+        _fill(self.conn, _kbindex.upsert)
+        # Old code: one new article, one rewritten memory.
+        self.new_id = legacy.legacy_upsert(
+            self.conn, path="02-wiki/w_new.md", layer="wiki", status="current",
+            body="new article", vector=_vector(50), file_hash="new")
+        self.rewritten_id = legacy.legacy_upsert(
+            self.conn, path="09-memory/m2.md", layer="memory", status="current",
+            body="memory body 2 again", vector=_vector(51), file_hash="mh2b")
+        self.before = _snapshot(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _stored_layers(self) -> dict:
+        return dict(self.conn.execute("SELECT doc_id, layer FROM vec_docs").fetchall())
+
+    def test_the_premise_old_code_hides_a_vector_from_its_layer(self):
+        stored = self._stored_layers()
+        self.assertIsNone(stored[self.new_id])
+        self.assertIsNone(stored[self.rewritten_id])
+        self.assertNotIn(self.new_id, _layer_ids(self.conn, "wiki"))
+        self.assertNotIn(self.rewritten_id, _layer_ids(self.conn, "memory"))
+        found = _kbindex.search(self.conn, query_vector=_vector(50), k=3,
+                                layers=("wiki",), fusion="cos")
+        self.assertNotIn("02-wiki/w_new.md", [r["path"] for r in found])
+        # A search over every layer still reads it: only the one-layer search
+        # (the prompt hook) is blind, which is why nobody would notice.
+        every = _kbindex.search(self.conn, query_vector=_vector(50), k=3, fusion="cos")
+        self.assertEqual(every[0]["path"], "02-wiki/w_new.md")
+
+    def test_they_are_found(self):
+        self.assertEqual(_kbindex.misfiled_vectors(self.conn),
+                         [(self.rewritten_id, "memory"), (self.new_id, "wiki")])
+
+    def test_repair_files_them_under_the_layer_of_their_document(self):
+        self.assertEqual(_kbindex.repair_vec_layers(self.conn), 2)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(_snapshot(self.conn), self.before,
+                         "a repair moves vectors, it changes none")
+        self.assertEqual(self._stored_layers(),
+                         dict(self.conn.execute("SELECT doc_id, layer FROM docs")))
+        self.assertIn(self.new_id, _layer_ids(self.conn, "wiki"))
+        self.assertIn(self.rewritten_id, _layer_ids(self.conn, "memory"))
+        found = _kbindex.search(self.conn, query_vector=_vector(50), k=3,
+                                layers=("wiki",), fusion="cos")
+        self.assertEqual(found[0]["path"], "02-wiki/w_new.md")
+        self.assertAlmostEqual(found[0]["cos"], 1.0, places=5)
+        self.assertEqual(_kbindex.misfiled_vectors(self.conn), [])
+        self.assertEqual(_kbindex.repair_vec_layers(self.conn), 0)
+
+    def test_a_clean_index_and_an_old_index_are_left_alone(self):
+        clean = _kbindex.connect(":memory:")
+        old = _kbindex.connect(":memory:")
+        empty = _kbindex.connect(":memory:")
+        try:
+            _kbindex.ensure_schema(clean, dim=DIM, embed_id=EMBED_ID)
+            _fill(clean, _kbindex.upsert)
+            legacy.ensure_legacy_schema(old, DIM, EMBED_ID)
+            _fill(old, legacy.legacy_upsert)
+            for conn in (clean, old, empty):
+                snap = _snapshot(conn) if _kbindex.vec_layout(conn) else None
+                self.assertEqual(_kbindex.misfiled_vectors(conn), [])
+                self.assertEqual(_kbindex.repair_vec_layers(conn), 0)
+                if snap is not None:
+                    self.assertEqual(_snapshot(conn), snap)
+        finally:
+            clean.close()
+            old.close()
+            empty.close()
+
+    def test_a_failure_halfway_changes_nothing(self):
+        class Failing(sqlite3.Connection):
+            inserts = 0
+
+            def execute(self, sql, *args):
+                if sql.startswith("INSERT INTO vec_docs(doc_id, layer, embedding)"):
+                    Failing.inserts += 1
+                    if Failing.inserts == 2:
+                        raise sqlite3.OperationalError("disk I/O error")
+                return super().execute(sql, *args)
+
+        tmp = Path(tempfile.mkdtemp(prefix="kb-misfiled-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        db = tmp / "kb-index.db"
+        first = _kbindex.connect(db)
+        try:
+            _kbindex.ensure_schema(first, dim=DIM, embed_id=EMBED_ID)
+            _fill(first, _kbindex.upsert)
+            for n, name in enumerate(("a", "b", "c")):
+                legacy.legacy_upsert(first, path=f"02-wiki/{name}.md", layer="wiki",
+                                     status="current", body=name, vector=_vector(60 + n),
+                                     file_hash=name)
+            before = _snapshot(first)
+        finally:
+            first.close()
+        conn = sqlite3.connect(str(db), factory=Failing)
+        self.addCleanup(conn.close)
+        conn.enable_load_extension(True)
+        conn.load_extension(_kbindex.vec0_extension())
+        conn.enable_load_extension(False)
+        with self.assertRaises(sqlite3.OperationalError):
+            _kbindex.repair_vec_layers(conn)
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(_snapshot(conn), before)
+        self.assertEqual(len(_kbindex.misfiled_vectors(conn)), 3)
+        self.assertEqual(_kbindex.repair_vec_layers(conn), 3)
+        self.assertEqual(_snapshot(conn), before)
+
+
 def _fake_vec(path, cache, recompute=True):
     h = sum(bytes(Path(path).name, "utf-8")) % 97
     return [float((h + i) % 13) / 13.0 + 0.05 for i in range(8)]
@@ -542,7 +665,8 @@ class BuilderMigrationTest(unittest.TestCase):
         self.assertIn("1 (re)indexed", out)
         self.assertEqual(len(after["docs"]), len(before["docs"]))
         self.assertEqual(after["vector_rows"], 7)
-        stored = dict(_kbindex.connect().execute("SELECT doc_id, layer FROM vec_docs"))
+        with closing(_kbindex.connect()) as conn:
+            stored = dict(conn.execute("SELECT doc_id, layer FROM vec_docs").fetchall())
         self.assertEqual(set(stored.values()), {"wiki", "memory"})
 
     def test_a_changed_vault_with_the_backend_down_is_still_migrated(self):
@@ -556,6 +680,43 @@ class BuilderMigrationTest(unittest.TestCase):
         layout, after = self._state()
         self.assertEqual(layout, 2)
         self.assertEqual(after, before)
+
+    def test_a_vector_that_older_code_misfiled_is_put_back_by_the_next_build(self):
+        """Nothing else would: the document's hash matches, so the builder
+        skips it, and a layout 2 index has nothing left to migrate."""
+        import struct
+        import _kbindex as kbi
+        self._build(rebuild=True)
+        conn = kbi.connect()
+        try:
+            doc_id, path, layer, status, fhash, title, created = conn.execute(
+                "SELECT doc_id, path, layer, status, hash, title, created FROM docs "
+                "WHERE path LIKE '%alpha.md'").fetchone()
+            blob = bytes(conn.execute(
+                "SELECT embedding FROM vec_docs WHERE doc_id = ?", (doc_id,)).fetchone()[0])
+            vector = list(struct.unpack(f"{len(blob) // 4}f", blob))
+            legacy.legacy_upsert(conn, path=path, layer=layer, status=status,
+                                 body="alpha body.", vector=vector, file_hash=fhash,
+                                 title=title, created=created)
+            self.assertEqual(kbi.misfiled_vectors(conn), [(doc_id, "wiki")])
+        finally:
+            conn.close()
+        self.calls.clear()
+        self.backend_up = False
+        out, err = self._build()
+        self.assertEqual(self.calls, [], "the repair asked the embed backend")
+        self.assertIn("1 vector(en)", err)
+        self.assertIn("0 (re)indexed", out)
+        conn = kbi.connect()
+        try:
+            self.assertEqual(kbi.misfiled_vectors(conn), [])
+            self.assertEqual(
+                dict(conn.execute("SELECT doc_id, layer FROM vec_docs").fetchall()),
+                dict(conn.execute("SELECT doc_id, layer FROM docs").fetchall()))
+        finally:
+            conn.close()
+        out, err = self._build()
+        self.assertNotIn("vector", out + err, "a second build has nothing to repair")
 
     def test_an_index_of_another_model_is_rebuilt_not_migrated(self):
         self._old_index()
@@ -578,6 +739,16 @@ class BuilderMigrationTest(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertIn("database is locked", err)
         self.assertIn("0 (re)indexed", out, "the run must go on after a failed migration")
+
+    def test_a_failed_repair_is_reported_and_the_run_goes_on(self):
+        self._build(rebuild=True)
+        import _kbindex as kbi
+        with patch.object(kbi, "repair_vec_layers",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            out, err = self._build()
+        self.assertIn("database is locked", err)
+        self.assertIn("0 (re)indexed", out)
+        self.assertEqual(self._state()[0], 2)
 
 
 class OtherReadersTest(unittest.TestCase):

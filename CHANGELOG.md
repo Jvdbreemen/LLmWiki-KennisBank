@@ -42,7 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectors of 2560 dimensions: 9.5-10.9 s (3 runs), every vector identical afterwards, a second process that kept
   querying saw no error. The page cache of the migrating connection is raised to 64 MiB for the duration: with
   SQLite's default of 2 MB the same copy took 215 s.
-  Tests: `tests/test_vec_layout.py` (32), with a layout 1 fixture built from the frozen v0.41.0 statements in
+  **Older code writing into a layout 2 index** (a rollback of the tooling after the migration, a second checkout of an
+  older version on the same vault, an old builder still running while the migration commits): its insert names no
+  layer, succeeds, and leaves the vector in a partition of its own, where a search for one layer never looks. A search
+  over every layer still reads it, so nobody would notice. Every index run now looks for such vectors
+  (`_kbindex.misfiled_vectors`, one scan of ids and layers, 145 ms on 12,829 vectors, no vector read) and files them
+  under the layer of their document (`_kbindex.repair_vec_layers`, one transaction, byte for byte). Until that run the
+  prompt hook does not see those documents: do not run v0.41.0 tooling against a migrated vault.
+  Tests: `tests/test_vec_layout.py` (39), with a layout 1 fixture built from the frozen v0.41.0 statements in
   `tests/_legacy_index.py`.
 
 - **A search for one layer reads that layer only (index layout 2).**
