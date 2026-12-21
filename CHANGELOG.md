@@ -25,6 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another embed model and an ungated index behave as before; another thread never gets the shared connection.
   The time saved per prompt is not measured yet.
 
+- **Index layout 2: the vector table is stored per layer, and an existing index migrates itself.**
+  `vec_docs` keeps its name and gets `layer TEXT PARTITION KEY`, so sqlite-vec stores the wiki vectors and the memory
+  vectors in chunks of their own. `_kbindex.ensure_schema` creates the new table and stamps `meta.schema_version`;
+  `_kbindex.upsert` files each vector under its layer; `_kbindex.vec_layout(conn)` tells the two layouts apart from
+  the table definition itself (not from the stamp, which can disagree with a table that older code made). This entry
+  changes storage only: every search still runs the statement it ran before and returns the same rows.
+  An index made by an older version keeps working as it is, for reading and for writing, and
+  `kb-experience-index.db`, which shares `ensure_schema`, keeps its old table until it is rebuilt.
+  `build-kb-index.py` migrates an index it keeps (same embed model, normalised vectors) with
+  `_kbindex.migrate_vec_layout`: in place, in one transaction, before the embed probe and without the embed backend,
+  because the vectors are copied byte for byte inside the file. A prompt that arrives meanwhile reads the old table
+  until the commit and the new one after it; a run that is stopped halfway changes nothing and the next run starts
+  again. The file is not replaced, because Windows refuses to replace or unlink an index that a reader holds. A failed
+  migration is reported on stderr and the run goes on with the old layout. Measured on a synthetic index of 12,829
+  vectors of 2560 dimensions: 9.5-10.9 s (3 runs), every vector identical afterwards, a second process that kept
+  querying saw no error. The page cache of the migrating connection is raised to 64 MiB for the duration: with
+  SQLite's default of 2 MB the same copy took 215 s.
+  Tests: `tests/test_vec_layout.py` (32), with a layout 1 fixture built from the frozen v0.41.0 statements in
+  `tests/_legacy_index.py`.
+
 ## [0.41.0] - 2026-12-07
 
 ### Added

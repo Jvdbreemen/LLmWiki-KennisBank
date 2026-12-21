@@ -20,6 +20,7 @@ import re
 import sqlite3
 import struct
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +29,22 @@ from _vaultpath import vault_root  # noqa: E402
 # Harde bovengrens van sqlite-vec: een vec0 KNN-query met k > 4096 gooit
 # "OperationalError: k too large". Zie search().
 VEC0_MAX_K = 4096
+
+#: Layout of the vector table, stamped in meta as ``schema_version``.
+#:
+#:   1  one vec0 table over every layer (up to v0.41.0). A search for one layer
+#:      reads the vectors of all of them and sorts the layers out afterwards.
+#:   2  the same table, ``vec_docs``, with ``layer TEXT PARTITION KEY``.
+#:      sqlite-vec keeps each layer in chunks of its own, so a search that
+#:      names one layer reads that layer's vectors only.
+#:
+#: The table NAME did not change, on purpose: every reader that asks for no
+#: layer (kb-mcp, kb-presearch, _maintenance, _corpus, atlas) runs the SQL it
+#: always ran and gets every layer, as before. See vec_layout() for how code
+#: tells the two apart and migrate_vec_layout() for the way from 1 to 2.
+SCHEMA_VERSION = 2
+
+_LAYER_PARTITION = re.compile(r"\blayer\s+text\s+partition\s+key\b", re.IGNORECASE)
 
 
 class IndexUnavailable(RuntimeError):
@@ -116,15 +133,43 @@ def connect(path=None) -> sqlite3.Connection:
         ) from exc
 
 
+def _vec_docs_ddl(dim: int) -> str:
+    """The vector table of layout 2. One place, so a new index and a migrated
+    one cannot end up with different tables."""
+    return ("CREATE VIRTUAL TABLE IF NOT EXISTS vec_docs USING vec0("
+            f"doc_id INTEGER PRIMARY KEY, layer TEXT PARTITION KEY, "
+            f"embedding float[{int(dim)}])")
+
+
+def vec_layout(conn: sqlite3.Connection) -> int:
+    """Layout of this index file's vector table: 2, 1, or 0 without the table.
+
+    Read from the table's own definition, not from the meta stamp. The file
+    outlives the code: CREATE ... IF NOT EXISTS keeps a table that an older
+    version made, an index can be restored from a snapshot (embed-sweep.py),
+    and kb-experience-index.db runs through the same ensure_schema. A stamp is
+    a second source of truth that can disagree with the table; sqlite_master
+    cannot. It costs one indexed read of an in-memory schema row (measured
+    74 us on a fresh read-only connection, 29 us after that), and it works
+    without the vec0 extension.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_docs'").fetchone()
+    if not row or not row[0]:
+        return 0
+    return 2 if _LAYER_PARTITION.search(row[0]) else 1
+
+
 def ensure_schema(conn: sqlite3.Connection, dim: int, embed_id: str) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS docs ("
         "doc_id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, "
         "layer TEXT, status TEXT, hash TEXT, title TEXT, created TEXT)")
-    conn.execute(
-        f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_docs USING vec0("
-        f"doc_id INTEGER PRIMARY KEY, embedding float[{int(dim)}])")
+    # IF NOT EXISTS: an index made before layout 2 keeps its table here. It
+    # stays fully usable (upsert and search both ask vec_layout), and only
+    # migrate_vec_layout() or a rebuild changes it.
+    conn.execute(_vec_docs_ddl(dim))
     conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(body)")
     # Provenance-sleutels per doc (TASK-88): voedt het bibliographic-coupling-
     # signaal. Eigen tabel (meerdere bronnen per doc), geen migratie nodig:
@@ -137,6 +182,9 @@ def ensure_schema(conn: sqlite3.Connection, dim: int, embed_id: str) -> None:
                  "ON doc_sources(source)")
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('dim', ?)", (str(int(dim)),))
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('embed_id', ?)", (embed_id,))
+    # The stamp says what the table IS, so it cannot contradict vec_layout().
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                 (str(vec_layout(conn)),))
     conn.commit()
 
 
@@ -243,8 +291,16 @@ def upsert(conn: sqlite3.Connection, *, path: str, layer: str, status: str,
             "VALUES (?,?,?,?,?,?)", (path, layer, status, file_hash, title, created))
         doc_id = cur.lastrowid
     conn.execute("INSERT INTO fts_docs(rowid, body) VALUES (?, ?)", (doc_id, body))
-    conn.execute("INSERT INTO vec_docs(doc_id, embedding) VALUES (?, ?)",
-                 (doc_id, _serialize(unit(vector))))
+    # Layout 2 files the vector under its layer. The layer MUST be named: an
+    # insert without it succeeds and lands in a NULL partition, where no search
+    # for one layer ever looks. A layout 1 table has no such column.
+    blob = _serialize(unit(vector))
+    if vec_layout(conn) >= 2:
+        conn.execute("INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
+                     (doc_id, layer, blob))
+    else:
+        conn.execute("INSERT INTO vec_docs(doc_id, embedding) VALUES (?, ?)",
+                     (doc_id, blob))
     for s in sources or ():
         conn.execute("INSERT OR IGNORE INTO doc_sources(doc_id, source) VALUES (?, ?)",
                      (doc_id, str(s)))
@@ -307,6 +363,152 @@ def prune(conn: sqlite3.Connection, keep_paths: set, layers=None) -> int:
             pass  # oude index zonder doc_sources-tabel
     conn.commit()
     return len(gone)
+
+
+# --- layout 1 -> layout 2 ----------------------------------------------------
+#
+# In place, in ONE transaction, and without the embed backend.
+#
+# In place, because the file cannot be swapped: on Windows neither unlink nor
+# os.replace works while a reader holds the index (WinError 32 / 5), and the
+# prompt hook and the MCP server are readers. A replaced file next to a
+# leftover -wal is worse still: SQLite replays the old log onto the new file.
+#
+# One transaction, because the old table is dropped on the way. In WAL mode a
+# reader keeps seeing the last committed state, so until the commit every
+# prompt reads the old table, whole, and after it the new one. A process that
+# is killed halfway (the index worker stops a job after 300 s) leaves nothing
+# behind: the log is discarded and the next run starts again.
+#
+# Without the backend, because the vectors are already here. They are copied
+# byte for byte, so nothing is embedded, normalised or rounded again.
+
+#: Page cache for the migrating connection, in KiB. This is the whole
+#: difference between minutes and seconds. vec0 keeps 1024 vectors in one blob
+#: (10 MB at 2560 dimensions) and reaches a vector by walking that blob's page
+#: chain from the start, for every row read and every row written. With
+#: SQLite's default cache of 2 MB the chain never fits and each walk goes back
+#: to the file: measured on a synthetic index of 12,829 vectors of 2560
+#: dimensions, 215 s for the copy out and back in. With 16 MiB or more: 12-13 s.
+MIGRATE_CACHE_KIB = 65536
+
+#: How many written vectors are read back and compared with the copy.
+MIGRATE_SAMPLE = 32
+
+
+def _evenly(ids: list, n: int) -> list:
+    """About n ids spread over the whole list, first and last included."""
+    if len(ids) <= n:
+        return list(ids)
+    step = max(1, len(ids) // n)
+    return sorted(set(ids[::step]) | {ids[-1]})
+
+
+def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None":
+    """Turn a layout 1 vector table into layout 2. None when there is nothing
+    to do (already layout 2, or no vector table at all).
+
+    ``conn`` is a read-write connection (connect()). ``progress`` is an
+    optional factory ``progress(total)`` giving a context manager with
+    ``step()``, called once per vector written (see _progress.Progress).
+
+    Returns {"vectors", "orphans", "layers", "seconds"}: vectors written,
+    vectors left out because no doc refers to them, the count per layer and
+    how long it took. Raises, with the old table untouched, when the counts do
+    not add up or a vector reads back differently.
+    """
+    if vec_layout(conn) != 1:
+        return None
+    started = time.monotonic()
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_docs'").fetchone()[0]
+    found = re.search(r"float\[(\d+)\]", sql)
+    if not found:
+        raise IndexUnavailable("schema_error",
+                               f"vec_docs has no float[N] column: {sql}")
+    dim = int(found.group(1))
+    conn.commit()
+    cache_before = conn.execute("PRAGMA cache_size").fetchone()[0]
+    conn.execute(f"PRAGMA cache_size=-{MIGRATE_CACHE_KIB}")
+    try:
+        # IMMEDIATE: take the write lock now. Another writer on the index
+        # (the sweep) makes this raise after the busy timeout, before anything
+        # was touched.
+        conn.execute("BEGIN IMMEDIATE")
+        # Out of the old table. Everything goes through the vec0 table itself,
+        # never through its chunk tables: those are sqlite-vec internals.
+        conn.execute("DROP TABLE IF EXISTS temp.kb_vec_migrate")
+        conn.execute("CREATE TEMP TABLE kb_vec_migrate "
+                     "(doc_id INTEGER PRIMARY KEY, embedding BLOB)")
+        conn.execute("INSERT INTO temp.kb_vec_migrate(doc_id, embedding) "
+                     "SELECT doc_id, embedding FROM vec_docs")
+        total = conn.execute("SELECT count(*) FROM vec_docs").fetchone()[0]
+        copied, damaged = conn.execute(
+            "SELECT count(*), sum(embedding IS NULL OR length(embedding) != ?) "
+            "FROM temp.kb_vec_migrate", (dim * 4,)).fetchone()
+        if copied != total or damaged:
+            raise IndexUnavailable(
+                "migration_failed",
+                f"copied {copied} of {total} vectors, {damaged or 0} of the wrong size")
+
+        conn.execute("DROP TABLE vec_docs")
+        conn.execute(_vec_docs_ddl(dim))
+        layers = [r[0] for r in conn.execute(
+            "SELECT DISTINCT layer FROM docs ORDER BY layer")]
+        expected = conn.execute(
+            "SELECT count(*) FROM temp.kb_vec_migrate m "
+            "JOIN docs d ON d.doc_id = m.doc_id").fetchone()[0]
+        per_layer: dict = {}
+        written_ids: list = []
+        tracker = progress(expected) if progress is not None else None
+        if tracker is not None:
+            tracker.__enter__()
+        try:
+            for layer in layers:
+                # docs drives the join, so the rows come in doc_id order
+                # without a sort over megabytes of vectors.
+                rows = conn.execute(
+                    "SELECT m.doc_id, m.embedding FROM docs d "
+                    "CROSS JOIN temp.kb_vec_migrate m ON m.doc_id = d.doc_id "
+                    "WHERE d.layer IS ? ORDER BY d.doc_id", (layer,))
+                for doc_id, blob in rows:
+                    conn.execute(
+                        "INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
+                        (doc_id, layer, blob))
+                    per_layer[layer] = per_layer.get(layer, 0) + 1
+                    written_ids.append(doc_id)
+                    if tracker is not None:
+                        tracker.step()
+        finally:
+            if tracker is not None:
+                tracker.__exit__(None, None, None)
+
+        # Into the new table: all of them, and a sample read back bit for bit.
+        written = conn.execute("SELECT count(*) FROM vec_docs").fetchone()[0]
+        if written != expected:
+            raise IndexUnavailable(
+                "migration_failed",
+                f"{written} vectors written where {expected} were expected")
+        for doc_id in _evenly(written_ids, MIGRATE_SAMPLE):
+            kept = conn.execute("SELECT embedding FROM temp.kb_vec_migrate "
+                                "WHERE doc_id = ?", (doc_id,)).fetchone()
+            now = conn.execute("SELECT embedding FROM vec_docs WHERE doc_id = ?",
+                               (doc_id,)).fetchone()
+            if not now or bytes(now[0]) != bytes(kept[0]):
+                raise IndexUnavailable(
+                    "migration_failed", f"vector of doc {doc_id} changed on the way")
+        conn.execute("DROP TABLE temp.kb_vec_migrate")
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                     (str(SCHEMA_VERSION),))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute(f"PRAGMA cache_size={int(cache_before)}")
+    return {"vectors": written, "orphans": total - written,
+            "layers": {str(k): v for k, v in per_layer.items()},
+            "seconds": time.monotonic() - started}
 
 
 def fts_expr(query_text: str) -> str:

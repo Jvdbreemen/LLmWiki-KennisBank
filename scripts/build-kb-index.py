@@ -128,6 +128,41 @@ def _collect():
     return items
 
 
+def _migrate_layout(conn) -> None:
+    """Bring an index that is kept to the current vector-table layout.
+
+    Layout 2 stores the vectors per layer (see _kbindex.SCHEMA_VERSION). The
+    vectors are copied inside the index file, so this needs no embed backend
+    and runs before the probe: an index that survives this run is migrated even
+    when the model is down. In place and in one transaction, so a prompt that
+    arrives meanwhile reads the old table until the commit and the new one
+    after it; a run that is stopped halfway changes nothing.
+
+    A failure is reported and is not fatal. The old layout stays fully usable,
+    search just reads every layer's vectors as it always did.
+    """
+    try:
+        if _kbindex.vec_layout(conn) != 1:
+            return
+        total = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
+        print(f"kb-index: vectortabel naar indeling {_kbindex.SCHEMA_VERSION} "
+              f"(per laag), {total} documenten; de bestaande index blijft "
+              f"bruikbaar tot dit klaar is", file=sys.stderr)
+        done = _kbindex.migrate_vec_layout(
+            conn, progress=lambda n: Progress(n, "vectoren per laag opslaan"))
+    except Exception as e:
+        print(f"kb-index: vectortabel niet omgezet ({type(e).__name__}: {e}); "
+              f"de index werkt verder in de oude indeling, volgende run opnieuw",
+              file=sys.stderr)
+        return
+    if done:
+        per_layer = ", ".join(f"{k} {v}" for k, v in sorted(done["layers"].items()))
+        print(f"kb-index: vectortabel omgezet naar indeling "
+              f"{_kbindex.SCHEMA_VERSION}: {done['vectors']} vectoren ({per_layer}), "
+              f"{done['orphans']} zonder document weggelaten, "
+              f"{done['seconds']:.1f}s")
+
+
 def main(rebuild: bool = False) -> None:
     eid = emb.embed_id()
     idx = _kbindex.index_path()
@@ -140,6 +175,12 @@ def main(rebuild: bool = False) -> None:
         try:
             has_meta = probe_conn.execute(
                 "SELECT name FROM sqlite_master WHERE name='meta'").fetchone()
+            # Same test as the "throw it away" branch below, inverted: an index
+            # of another model or without normalised vectors is rebuilt from
+            # scratch and gets the current layout that way.
+            if (has_meta and _kbindex.is_valid_for(probe_conn, eid)
+                    and _kbindex.meta_get(probe_conn, "unit_norm") == "1"):
+                _migrate_layout(probe_conn)
             fresh_enough = (_kbindex.is_valid_for(probe_conn, eid)
                             and _kbindex.meta_get(probe_conn, "unit_norm") == "1"
                             # A cap change alters what indexed FTS rows should
