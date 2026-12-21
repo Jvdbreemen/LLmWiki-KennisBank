@@ -34,6 +34,12 @@ made it (both from the frozen statements in tests/_legacy_index.py), and the
 Real index, fake vectors, no embedding model. The vectors have 8 dimensions
 because layout 3 needs a multiple of 8; the last four are zero, so every
 cosine is that of the first four.
+
+The bit vectors are used only in the setting they were measured in (2560
+dimensions, see ``_kbindex.SHORTLIST_MIN_DIM``). The ``...BitLayoutTest``
+classes lift that condition to show the mechanism on this small fixture, and
+each has a test with the constants as shipped: an index of 8 dimensions is
+then searched by scanning the floats, as on layout 2.
 """
 from __future__ import annotations
 
@@ -800,6 +806,12 @@ class _OldLayout:
     IN_A_LAYER = 0
 
 
+#: The conditions of the measured setting as shipped, and lifted for a
+#: fixture of 8 dimensions.
+SHIPPED = {"SHORTLIST_MIN_DIM": _kbindex.SHORTLIST_MIN_DIM}
+LIFTED = {"SHORTLIST_MIN_DIM": DIM}
+
+
 class _BitLayout:
     """The same tests on an index of layout 3, the one the module under test
     makes. Each search takes its candidates from the bit vectors of its layer
@@ -808,6 +820,16 @@ class _BitLayout:
     LAYOUT = 3
     KNN_SHARED = 2
     SCANS_SHARED = (0, 2, 2)
+
+    def setUp(self):
+        lifted = patch.multiple(_kbindex, **LIFTED)
+        lifted.start()
+        self.addCleanup(lifted.stop)
+        super().setUp()
+
+    def shipped(self):
+        """The constants as shipped, inside a test of this class."""
+        return patch.multiple(_kbindex, **SHIPPED)
 
 
 class _BitLayoutVault(_BitLayout):
@@ -846,7 +868,14 @@ class HookSingleScanOldLayoutTest(_OldLayout, HookSingleScanTest):
 
 
 class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
-    pass
+
+    def test_as_shipped_an_index_of_8_dimensions_is_scanned(self):
+        lifted = self._pair(memo=_kbindex.SearchMemo(self.conn))
+        self.assertEqual(self._scans(), (0, 2, 2))
+        self.statements.clear()
+        with self.shipped():
+            self.assertEqual(self._pair(memo=_kbindex.SearchMemo(self.conn)), lifted)
+        self.assertEqual(self._scans(), (2, 0, 0))
 
 
 class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
@@ -876,6 +905,14 @@ class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
             self._shared_hits(PROMPT, "minmax")
         self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
+    def test_as_shipped_an_index_of_8_dimensions_is_scanned(self):
+        self.untie()
+        lifted = self._shared_hits(PROMPT, "minmax")
+        spy = IndexSpy()
+        with self.shipped(), spy.watch():
+            self.assertEqual(self._shared_hits(PROMPT, "minmax"), lifted)
+        self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
+
 
 class HookSingleScanBitLayoutTest(_BitLayoutVault, HookSingleScanTest):
 
@@ -900,6 +937,18 @@ class HookSingleScanBitLayoutTest(_BitLayoutVault, HookSingleScanTest):
         self.assertIn("KennisBank-wiki", ctx)
         self.assertIn("KennisBank-geheugen", ctx)
         self.assertEqual(ctx, expected)
+        self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
+
+    def test_hook_as_shipped_scans_the_floats_of_an_index_of_8_dimensions(self):
+        self.untie()
+        with self._env():
+            lifted = self._context(self._run_hook())
+        spy = IndexSpy()
+        with self.shipped(), self._env(), spy.watch():
+            ctx = self._context(self._run_hook())
+        self.assertIn("KennisBank-wiki", ctx)
+        self.assertIn("KennisBank-geheugen", ctx)
+        self.assertEqual(ctx, lifted)
         self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
 

@@ -831,6 +831,23 @@ def _single_layer(layers) -> "str | None":
 #: its layer again, as on layout 2.
 LAYER_SHORTLIST = 200
 
+#: The shortlist is used only in the setting it was measured in. Outside it a
+#: single-layer search scans the floats of its layer, as on layout 2: slower
+#: on a large layer, and exact.
+#:
+#: The fewest dimensions. A bit says on which side of zero one dimension
+#: lies, so the order of the bits follows the order of the distances better
+#: the more dimensions there are, and the 200 was measured at 2560. Offline,
+#: with the same 2560-dimensional vectors cut to their first d dimensions and
+#: normalised again (a stand-in for a shorter model, not a measurement of
+#: one), 306 labelled questions on the memory layer of 12,210 documents: the
+#: exact three best were all among the 200 nearest by bits for 306 questions
+#: at 2560 dimensions (farthest place 52) and at 1536 (place 193, next to the
+#: edge), for 305 at 1024 (place 745), 302 at 768, 282 at 512. The exact five
+#: best: 306, 305, 298, 293, 253. An index of fewer dimensions keeps its bits
+#: (layout 3) and does not use them.
+SHORTLIST_MIN_DIM = 2560
+
 
 def layer_shortlist() -> int:
     """The shortlist size in force: LAYER_SHORTLIST, or ``KB_LAYER_SHORTLIST``
@@ -1033,7 +1050,10 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         200. A pool larger than the shortlist is never cut down to it: the
         search then scans the floats of the layer, as on layout 2, and so it
         does with ``KB_LAYER_SHORTLIST=0`` and for a pool that holds two
-        documents at exactly the same distance.
+        documents at exactly the same distance. The bits are used only in
+        the setting the shortlist was measured in: an index of fewer than
+        SHORTLIST_MIN_DIM (2560) dimensions is searched by scanning the
+        floats of the layer, and that result is exact.
       - the lexical arm is restricted to the same layer. Its LIMIT is the
         pool, and a pool this small, taken over every layer, could hold no
         document of the requested layer at all.
@@ -1091,8 +1111,12 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
     # The bits only where they can fill the whole pool: one layer, a table
-    # that has them, and a pool no larger than the shortlist.
-    shortlist = layer_shortlist() if (layer is not None and layout >= 3) else 0
+    # that has them, vectors of the dimension the shortlist was measured at
+    # (4 bytes per dimension in the blob), and a pool no larger than the
+    # shortlist.
+    shortlist = 0
+    if layer is not None and layout >= 3 and len(blob) // 4 >= SHORTLIST_MIN_DIM:
+        shortlist = layer_shortlist()
     if limit > shortlist:
         shortlist = 0
     if memo is not None:
