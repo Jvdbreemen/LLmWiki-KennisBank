@@ -47,8 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A search for one layer reads that layer only (index layout 2).**
   `_kbindex.search` with exactly one layer, on an index of layout 2, runs its KNN inside that layer's partition
-  (`... AND layer = ?`) and takes a small candidate pool from it: `_kbindex.layer_pool(k)` = `max(4 * k, 20)`, capped
-  at 4096 (`LAYER_POOL_PER_HIT`, `LAYER_POOL_FLOOR`). The pool over the whole corpus that kept a small layer from being
+  (`... AND layer = ?`) and takes a small candidate pool from it: `_kbindex.layer_pool(k)` = `max(20, k)`, capped at
+  4096 (`LAYER_POOL_FLOOR`). The pool does not grow with k below 20, so the first three hits of a search for eight are
+  the three hits of a search for three; a pool set by hand (`pool=`, `KB_LAYER_POOL`) is never smaller than k. The
+  pool over the whole corpus that kept a small layer from being
   crowded out is not needed there, and neither is the document count. The lexical arm of such a search is restricted
   to the same layer with a join on `docs`; the memory layer still has no lexical arm unless `KB_MEMORY_FTS=1`.
   `SearchMemo` keeps KNN rows per layer, so the prompt hook now runs two small scans on its one connection (wiki,
@@ -63,7 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of at most 4096 documents, so one lexical rank is worth up to 0.3/19 where it could be worth as little as
   0.3/4095: keywords can weigh more in the order of the wiki hits. No weight or threshold was changed. Run
   `kb-eval.py` on both layers before deploying; `KB_LAYER_POOL=<n>` (or `pool=` on `search()`) sets the pool for such
-  a measurement. kb-eval asks 5 hits and the hook 3: both get the pool of 20, so the eval scores what the hook injects.
+  a measurement. kb-eval asks 5 hits and the hook `retrieve_top_n` (3 by default): every k up to 20 gets the pool of
+  20, so the eval scores what the hook injects. Above 20 hits the pool is k and the scale moves with it
+  (`scripts/dev/rerank-eval.py --depth` above 20 measures another scoring than the hook).
   **Also fixed by it:** above 4096 documents the old pool could no longer cover the corpus, and a layer whose
   documents all ranked beyond the nearest 4096 came back empty. A partition cannot be crowded out.
   `_experience.experience_hits` passes `pool=4096` and so keeps the pool it had: a projection mixes statuses in one

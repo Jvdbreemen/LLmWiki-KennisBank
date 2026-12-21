@@ -303,17 +303,20 @@ class OneLayerTest(IndexCase):
         self.addCleanup(self.new.set_trace_callback, None)
         seen, spy = self._spy_knn()
         with spy:
-            for k in (3, 5, 8, 2000):
+            for k in (3, 5, 8, 20, 21, 2000, 5000):
                 _kbindex.search(self.new, query_vector=self.queries[0], k=k,
                                 layers=("memory",), fusion="cos")
-        self.assertEqual(seen, [(20, "memory"), (20, "memory"), (32, "memory"),
+        self.assertEqual(seen, [(20, "memory"), (20, "memory"), (20, "memory"),
+                                (20, "memory"), (21, "memory"), (2000, "memory"),
                                 (4096, "memory")])
         self.assertEqual(_kbindex.VEC0_MAX_K, 4096)
         self.assertEqual(_kbindex.layer_pool(3), 20)
         self.assertEqual(_kbindex.layer_pool(5), 20,
                          "kb-eval asks k=5 and the hook k=3: both must search the same pool")
-        self.assertEqual(len(trace.knn()), 4)
-        self.assertEqual(trace.count(LAYER_SQL), 4)
+        self.assertEqual([_kbindex.layer_pool(k) for k in range(1, 21)], [20] * 20,
+                         "below the floor the pool does not move with k")
+        self.assertEqual(len(trace.knn()), 7)
+        self.assertEqual(trace.count(LAYER_SQL), 7)
         self.assertEqual(trace.count(COUNT_SQL), 0, "the corpus size is not needed any more")
 
     def test_the_pool_can_be_set_per_call_and_from_the_environment(self):
@@ -333,6 +336,39 @@ class OneLayerTest(IndexCase):
         self.assertEqual([pool for pool, _ in seen],
                          [7, 11, 7, 4096, 20, 20, 20, 20, 4096])
         self.assertEqual({layer for _, layer in seen}, {"wiki"})
+
+    def test_the_first_hits_do_not_depend_on_how_many_are_asked(self):
+        """The hook's wiki block is the top of the list whatever
+        retrieve_top_n says, and kb-eval (k=5) scores the pool the hook (k=3)
+        injects from. With a pool that grew with k, "minmax" and "rrf" scored
+        a search for 8 on another scale than a search for 3: other scores,
+        and in 20 of 40 cases of this fixture another top 3."""
+        compared = 0
+        for query in self.queries:
+            for fusion in FUSIONS:
+                for text in ("", "alpha golf kilo"):
+                    case = dict(query_vector=query, query_text=text, layers=("wiki",),
+                                fusion=fusion, min_cos=0.2)
+                    short = _kbindex.search(self.new, k=3, **case)
+                    for k in (5, 6, 8, 20):
+                        with self.subTest(fusion=fusion, text=text, k=k):
+                            self.assertEqual(
+                                _kbindex.search(self.new, k=k, **case)[:3], short)
+                            compared += len(short)
+        self.assertGreater(compared, 100, "vacuous: nothing was compared")
+
+    def test_a_pool_is_never_smaller_than_the_number_of_hits_asked(self):
+        """A pool below k would return fewer hits than the layer holds, and
+        say nothing."""
+        query = self.queries[0]
+        case = dict(query_vector=query, k=30, layers=("memory",), fusion="cos")
+        truth = [p for p, _ in _brute_force(self.docs, query, "memory", 30)]
+        self.assertEqual([r["path"] for r in _kbindex.search(self.new, pool=5, **case)],
+                         truth)
+        with patch.dict(os.environ, {"KB_LAYER_POOL": "10"}):
+            self.assertEqual(_kbindex.layer_pool(30), 30)
+            self.assertEqual([r["path"] for r in _kbindex.search(self.new, **case)],
+                             truth)
 
     def test_a_layer_given_twice_is_still_one_layer(self):
         seen, spy = self._spy_knn()
@@ -451,17 +487,21 @@ class LexicalArmTest(unittest.TestCase):
         top = _kbindex.search(self.new, query_vector=self.query, query_text=self.text,
                               k=3, layers=("wiki",), min_cos=0.5, fusion="rrf")
         self.assertIn("wiki/lexical.md", [r["path"] for r in top])
+        # A floor that no article reaches by its vector (the nearest one has
+        # cosine 0.99995) leaves exactly what the words found.
         for fusion in FUSIONS:
             with self.subTest(fusion=fusion):
                 rows = _kbindex.search(self.new, query_vector=self.query,
-                                       query_text=self.text, k=25, pool=20,
-                                       layers=("wiki",), min_cos=0.5, fusion=fusion)
-                hit = [r for r in rows if r["path"] == "wiki/lexical.md"]
-                self.assertEqual(len(hit), 1, "the article was not found")
-                self.assertTrue(hit[0]["fts"])
-                self.assertIsNone(hit[0]["cos"])
-                self.assertEqual(len(rows), 21, "20 by vector and 1 by its words")
-                self.assertTrue(all(r["layer"] == "wiki" for r in rows))
+                                       query_text=self.text, k=3,
+                                       layers=("wiki",), min_cos=0.99999, fusion=fusion)
+                self.assertEqual([r["path"] for r in rows], ["wiki/lexical.md"])
+                self.assertTrue(rows[0]["fts"])
+                self.assertIsNone(rows[0]["cos"])
+                self.assertEqual(rows[0]["layer"], "wiki")
+                self.assertEqual(
+                    _kbindex.search(self.new, query_vector=self.query, k=3,
+                                    layers=("wiki",), min_cos=0.99999, fusion=fusion),
+                    [], "premise: without the words nothing passes this floor")
 
     def test_the_lexical_statement_joins_docs_on_the_layer(self):
         trace = Trace(self.new)
@@ -471,6 +511,65 @@ class LexicalArmTest(unittest.TestCase):
         self.assertEqual(len(lexical), 1)
         self.assertIn("JOIN docs", lexical[0])
         self.assertIn("docs.layer =", lexical[0])
+        self.assertTrue(lexical[0].endswith("LIMIT 20"), lexical[0][-60:])
+
+    def test_the_lexical_arm_is_cut_at_the_pool(self):
+        """Only the best keyword matches of the layer, as many as the pool,
+        count as keyword hits. That cut sets the scale of the lexical arm and
+        decides which documents pass the relevance floor on their words, so it
+        is part of the scoring and is pinned here."""
+        docs = [dict(d) for d in self.docs]
+        # 24 articles that match the words better than weak.md does, all far
+        # from the query; weak.md mentions the word once and is the nearest.
+        for n in range(24):
+            docs.append({"path": f"wiki/strong{n:02d}.md", "layer": "wiki",
+                         "status": "current", "file_hash": "h",
+                         "body": "kernreactor splijtstof " * 12,
+                         "vector": [-1.0, 0.0, 0.0, 0.2, 0.01 * n, 0.0]})
+        docs.append({"path": "wiki/weak.md", "layer": "wiki", "status": "current",
+                     "file_hash": "h",
+                     "body": "one mention of the kernreactor and then " + "filler " * 80,
+                     "vector": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]})
+        conn = _index(2, docs)
+        self.addCleanup(conn.close)
+        ranked = [r[0] for r in conn.execute(
+            "SELECT d.path FROM fts_docs JOIN docs d ON d.doc_id = fts_docs.rowid "
+            "WHERE fts_docs MATCH ? AND d.layer = 'wiki' ORDER BY fts_docs.rank",
+            (_kbindex.fts_expr(self.text),)).fetchall()]
+        self.assertEqual(len(ranked), 26)
+        self.assertGreater(ranked.index("wiki/weak.md"), 20,
+                           "premise: weak.md is not among the 20 best matches")
+        case = dict(query_vector=self.query, query_text=self.text, k=3,
+                    layers=("wiki",), fusion="minmax")
+        cut = _kbindex.search(conn, **case)
+        self.assertEqual(cut[0]["path"], "wiki/weak.md")
+        self.assertFalse(cut[0]["fts"], "the 21st keyword match and beyond do not count")
+        whole = _kbindex.search(conn, pool=_kbindex.VEC0_MAX_K, **case)
+        self.assertTrue([r for r in whole if r["path"] == "wiki/weak.md"][0]["fts"])
+        # A floor that only weak.md reaches by its vector: every other row is
+        # there on its words alone.
+        passed = _kbindex.search(conn, query_vector=self.query, query_text=self.text,
+                                 k=20, layers=("wiki",), fusion="rrf",
+                                 min_cos=0.99999999)
+        self.assertEqual(len(passed), 20)
+        self.assertEqual([r["path"] for r in passed if not r["fts"]], ["wiki/weak.md"])
+
+    def test_a_layer_given_twice_keeps_its_lexical_arm_as_before(self):
+        """v0.41.0 dropped the lexical arm for ``layers == ("memory",)`` and for
+        nothing else. A caller that names the layer twice had the arm then, and
+        has it on both layouts now."""
+        for layout in (1, 2):
+            with self.subTest(layout=layout):
+                conn = _index(layout, self.docs)
+                self.addCleanup(conn.close)
+                trace = Trace(conn)
+                _kbindex.search(conn, query_vector=self.query, query_text=self.text,
+                                k=3, layers=("memory", "memory"))
+                self.assertEqual(trace.count(FTS_SQL), 1)
+                trace.clear()
+                _kbindex.search(conn, query_vector=self.query, query_text=self.text,
+                                k=3, layers=("memory",))
+                self.assertEqual(trace.count(FTS_SQL), 0)
 
     def test_a_memory_search_still_has_no_lexical_arm(self):
         trace = Trace(self.new)

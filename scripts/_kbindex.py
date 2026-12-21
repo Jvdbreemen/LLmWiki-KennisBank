@@ -566,31 +566,36 @@ def _minmax(values: dict) -> dict:
     return {k: (v - lo) / (hi - lo) for k, v in values.items()}
 
 
-#: Candidate pool of a single-layer search on a layout 2 index: this many
-#: nearest documents of the layer per requested hit, and never fewer than the
-#: floor. Both the vector arm and the lexical arm are cut at it.
+#: Candidate pool of a single-layer search on a layout 2 index: the nearest
+#: documents of the layer, this many. Both the vector arm and the lexical arm
+#: are cut at it.
 #:
 #: The pool decides more than cost. "minmax" scales every score between the
 #: best and the worst candidate, and "rrf" ranks within it, so another pool is
 #: another scoring: change it only with kb-eval next to it. ``KB_LAYER_POOL``
 #: in the environment, or ``pool=`` on search(), sets it for a measurement.
 #:
-#: The floor is what keeps the eval honest: kb-eval asks for 5 hits where the
-#: prompt hook asks for 3, and both land on 20.
-LAYER_POOL_PER_HIT = 4
+#: For the same reason the pool does NOT grow with k. Up to 20 hits every
+#: search of a layer scores in the same 20 candidates, so the first three of a
+#: search for eight are the three of a search for three, and kb-eval (5 hits)
+#: measures the scoring the prompt hook (retrieve_top_n, 3 by default) injects
+#: from. Only a search for more hits than the pool holds gets a pool of k, and
+#: with it another scale.
 LAYER_POOL_FLOOR = 20
 
 
 def layer_pool(k: int) -> int:
-    """How many candidates a single-layer search takes from its layer."""
+    """How many candidates a single-layer search takes from its layer: the
+    floor (or ``KB_LAYER_POOL``), and never fewer than the k hits asked."""
+    pool = LAYER_POOL_FLOOR
     raw = os.environ.get("KB_LAYER_POOL", "")
     if raw:
         try:
             if int(raw) > 0:
-                return min(int(raw), VEC0_MAX_K)
+                pool = int(raw)
         except ValueError:
-            pass  # not a number: the default below
-    return min(max(int(k) * LAYER_POOL_PER_HIT, LAYER_POOL_FLOOR), VEC0_MAX_K)
+            pass  # not a number: the default
+    return min(max(pool, int(k), 1), VEC0_MAX_K)
 
 
 def _single_layer(layers) -> "str | None":
@@ -720,9 +725,10 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     see SCHEMA_VERSION) a search that names exactly one layer stays inside it:
 
       - the KNN reads that layer's partition only, and takes layer_pool(k)
-        candidates from it (``pool`` overrides the number). A pool over the
-        whole corpus is no longer needed to keep a small layer from being
-        crowded out by a large one (TASK-10): nothing else is in the scan.
+        candidates from it (``pool`` overrides the number): 20 for every k up
+        to 20, and never fewer than k. A pool over the whole corpus is no
+        longer needed to keep a small layer from being crowded out by a large
+        one (TASK-10): nothing else is in the scan.
       - the lexical arm is restricted to the same layer. Its LIMIT is the
         pool, and a pool this small, taken over every layer, could hold no
         document of the requested layer at all.
@@ -757,7 +763,8 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     elif pool is None:
         limit = layer_pool(k)
     else:
-        limit = min(max(int(pool), 1), VEC0_MAX_K)
+        # Never below k: a smaller pool would return fewer hits than asked.
+        limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
     vec_rows = (_knn(conn, blob, limit, layer) if memo is None
                 else memo.knn(blob, limit, layer))
@@ -776,7 +783,10 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # docs/research/embedding-model-sweep-2026-08.md.
     #
     # KB_MEMORY_FTS=1 restores the old behaviour for re-measurement.
-    memory_only = tuple(layers or ()) == ("memory",) or layer == "memory"
+    #
+    # The test is the one v0.41.0 had, on both layouts: exactly the layer
+    # memory, named once.
+    memory_only = tuple(layers or ()) == ("memory",)
     fts_allowed = (not memory_only) or os.environ.get("KB_MEMORY_FTS", "") == "1"
     expr = fts_expr(query_text) if fts_allowed else ""
     if expr:
