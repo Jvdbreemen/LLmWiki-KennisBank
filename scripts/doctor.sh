@@ -694,6 +694,43 @@ except Exception:
   fi
 fi
 
+# 11c-quinquies. Layout of the vector table (index layout 2, vectors per
+# layer). The migration runs inside the index job, and that job's output goes
+# nowhere (index-launch.py), so without this line a migration that keeps
+# failing would leave the old layout forever and nobody would see it. The same
+# goes for vectors that older code wrote into a layout 2 index without their
+# layer: a search for one layer, which is what the prompt hook runs, does not
+# see those documents.
+if command -v python3 >/dev/null 2>&1 && [ -f "$VAULT/.claude/kb-index.db" ] && [ -f "$SCRIPTS_DIR/_kbindex.py" ]; then
+  VEC_LAYOUT="$(python3 -c 'import sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+try:
+    import _kbindex
+    conn = sqlite3.connect(f"file:{sys.argv[2]}?mode=ro", uri=True)
+    layout = _kbindex.vec_layout(conn)
+    misfiled = "?"
+    if layout >= 2:
+        try:
+            conn.enable_load_extension(True)
+            conn.load_extension(_kbindex.vec0_extension())
+            conn.enable_load_extension(False)
+            misfiled = len(_kbindex.misfiled_vectors(conn))
+        except Exception:
+            misfiled = "?"
+    conn.close()
+    print(f"{layout} {misfiled}")
+except Exception:
+    print("ERR")' "$SCRIPTS_DIR" "$VAULT/.claude/kb-index.db" 2>/dev/null | tr -d '\r')"
+  case "$VEC_LAYOUT" in
+    "2 0") report_pass "kb-index layout" "2 (vectoren per laag)" ;;
+    "2 ?") report_pass "kb-index layout" "2 (vectoren per laag; de lagen zelf zijn niet gecontroleerd: vec0 laadt niet in python3)" ;;
+    "2 "*) report_warn "kb-index layout" "${VEC_LAYOUT#2 } vector(en) staan niet onder de laag van hun document; de prompt-hook ziet die documenten niet. Fix: python3 \"\$VAULT/.claude/scripts/build-kb-index.py\"" ;;
+    "1 "*) report_warn "kb-index layout" "1 (alle lagen in een tabel): elke prompt leest alle vectoren. De eerstvolgende indexrun zet dit om; blijft deze melding staan, draai dan python3 \"\$VAULT/.claude/scripts/build-kb-index.py\" en lees de uitvoer" ;;
+    "0 "*) report_info "kb-index layout" "index zonder vectortabel" ;;
+    *) report_info "kb-index layout" "kon de indeling niet bepalen (oudere _kbindex.py?); run: bash setup.sh" ;;
+  esac
+fi
+
 # 11d. Temporele locale-vocabulaire. Toetst de GELADEN tabel, niet de
 # aanwezigheid van het bestand: een aanwezig-maar-onleesbaar activity-locales.json
 # faalt stil open en laat de datumparser met een lege Laag 1 achter.
