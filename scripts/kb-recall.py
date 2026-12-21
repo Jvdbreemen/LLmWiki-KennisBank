@@ -193,8 +193,8 @@ def shared_index():
     used to open its own read-only connection, and both searches ran the same
     brute-force KNN over every stored vector. Inside this block they share one
     connection, one read of the embed_id and unit_norm stamps, and the KNN
-    rows: on an index that stores its vectors per layer (layout 2) each search
-    scans its own layer only, on an older index one scan serves both::
+    rows: on an index that stores its vectors per layer (layout 2 and 3) each
+    search reads its own layer only, on an older index one scan serves both::
 
         with kb_recall.shared_index():
             if kb_recall.index_is_gated():

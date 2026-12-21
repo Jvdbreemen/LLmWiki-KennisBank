@@ -1,9 +1,10 @@
 """doctor.sh says which layout the vector table has, and when it is damaged.
 
-The migration to layout 2 (vectors per layer) runs inside the index job, and
-that job's output goes nowhere. Without a doctor line a migration that keeps
-failing leaves the old layout forever, unseen, and so do vectors that older
-code wrote into a layout 2 index without their layer.
+The migration to layout 3 (vectors per layer, each with a bit vector; layout 2
+for an index whose dimension is no multiple of 8) runs inside the index job,
+and that job's output goes nowhere. Without a doctor line a migration that
+keeps failing leaves the old layout forever, unseen, and so do vectors that
+older code wrote into a layout 2 index without their layer.
 
 Runs the real block of scripts/doctor.sh, cut out between its two section
 markers, with stub report functions: the whole doctor takes about 18 s and
@@ -74,15 +75,20 @@ class DoctorIndexLayoutTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _index(self, layout: int):
+    def _index(self, layout: int, dim: int = DIM):
+        """An index of that layout; ``dim`` 8 where it matters that the
+        dimension could carry bits (layout 3 needs it)."""
+        pad = [0.125] * (dim - DIM)
         conn = _kbindex.connect(self.db)
-        upsert = legacy.make_index(conn, layout, DIM, "ollama:test")
+        upsert = legacy.make_index(conn, layout, dim, "ollama:test")
         for n in range(3):
             upsert(conn, path=f"02-wiki/w{n}.md", layer="wiki", status="current",
-                   body=f"wiki {n}", vector=[1.0, float(n), 0.5, 0.25], file_hash=f"w{n}")
+                   body=f"wiki {n}", vector=[1.0, float(n), 0.5, 0.25] + pad,
+                   file_hash=f"w{n}")
         for n in range(4):
             upsert(conn, path=f"09-memory/m{n}.md", layer="memory", status="current",
-                   body=f"memory {n}", vector=[0.5, 1.0, float(n), 0.25], file_hash=f"m{n}")
+                   body=f"memory {n}", vector=[0.5, 1.0, float(n), 0.25] + pad,
+                   file_hash=f"m{n}")
         return conn
 
     def _doctor(self) -> list:
@@ -104,8 +110,60 @@ class DoctorIndexLayoutTest(unittest.TestCase):
     def test_no_index_says_nothing(self):
         self.assertEqual(self._doctor(), [])
 
-    def test_a_per_layer_index_passes(self):
+    def test_an_index_with_bit_vectors_passes(self):
+        self._index(3, dim=8).close()
+        lines = self._doctor()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("pass|kb-index layout|3 "), lines)
+
+    def test_a_per_layer_index_that_cannot_carry_bits_passes(self):
+        """4 dimensions: sqlite-vec cannot quantise such a vector, so layout 2
+        is where this index ends."""
         self._index(2).close()
+        lines = self._doctor()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("pass|kb-index layout|2 "), lines)
+
+    def test_a_per_layer_index_that_waits_for_its_bits_is_a_warning(self):
+        """Layout 2 at a dimension that can carry bits: the migration to
+        layout 3 has not run yet, or keeps failing."""
+        self._index(2, dim=8).close()
+        lines = self._doctor()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("warn|kb-index layout|2 "), lines)
+        self.assertIn("indeling 3", lines[0])
+        self.assertIn("build-kb-index.py", lines[0])
+
+    def test_a_vector_outside_its_layer_on_layout_3_is_a_warning(self):
+        if not self.vec0:
+            self.skipTest("the python3 that bash finds has no sqlite-vec")
+        conn = self._index(3, dim=8)
+        try:
+            # A row that names its bits but not its layer: no version of the
+            # tooling writes it, the check is there for whatever else does.
+            blob = _kbindex._serialize(_kbindex.unit([1.0] * 8))
+            conn.execute("DELETE FROM vec_docs WHERE doc_id = 1")
+            conn.execute(
+                "INSERT INTO vec_docs(doc_id, embedding, embedding_bit) "
+                "VALUES (1, ?, vec_quantize_binary(?))", (blob, blob))
+            conn.commit()
+            self.assertEqual(len(_kbindex.misfiled_vectors(conn)), 1)
+        finally:
+            conn.close()
+        lines = self._doctor()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("warn|kb-index layout|1 vector(en) "), lines)
+
+    def test_a_kbindex_from_before_layout_3_still_gets_its_line(self):
+        """Half an upgrade: this doctor.sh next to a _kbindex.py that knows
+        vec_layout but not wanted_layout. The line says what that module
+        sees, and does not fall back to "could not determine"."""
+        self._index(2, dim=8).close()
+        deployed = self.vault / ".claude" / "scripts" / "_kbindex.py"
+        deployed.write_text(
+            "def vec_layout(conn):\n    return 2\n"
+            "def vec0_extension():\n    raise ImportError('not here')\n",
+            encoding="utf-8")
         lines = self._doctor()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("pass|kb-index layout|2 "), lines)

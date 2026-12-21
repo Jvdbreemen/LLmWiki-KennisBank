@@ -1116,11 +1116,11 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # docs/research/embedding-model-sweep-2026-08.md.
     #
     # KB_MEMORY_FTS=1 turns the arm back on for re-measurement. On an index of
-    # layout 2 or 3 that is the per-layer arm (the pool's best keyword matches of the
-    # memory layer), not the arm TASK-128 measured: repeat that measurement on
-    # an index of layout 1.
+    # layout 2 or 3 that is the per-layer arm (the pool's best keyword matches
+    # of the memory layer), not the arm TASK-128 measured: repeat that
+    # measurement on an index of layout 1.
     #
-    # The test is the one v0.41.0 had, on both layouts: exactly the layer
+    # The test is the one v0.41.0 had, on every layout: exactly the layer
     # memory, named once.
     memory_only = tuple(layers or ()) == ("memory",)
     fts_allowed = (not memory_only) or os.environ.get("KB_MEMORY_FTS", "") == "1"
