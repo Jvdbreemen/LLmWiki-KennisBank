@@ -14,15 +14,17 @@ kb-index.db and KNN statements run. Per prompt that was 3 and 2. It is 1 and,
 depending on the layout of the index (see tests/test_vec_layout.py and
 tests/test_bit_layout.py):
 
-  - layout 3, a bit vector next to every float vector: 2 KNN over the bits,
-    each inside one layer's partition, each followed by one statement that
-    reads the exact distance of the shortlisted documents. No float vector is
-    scanned, unless a pool holds two documents at exactly the same distance:
-    that layer is then scanned after all. The vault fixture has such a pair in
-    its memory layer (two documents with the query's own vector), so its count
-    is 1 float scan; the same vault without the pair scans none;
+  - layout 3, a bit vector next to every float vector: the wiki search
+    scans the floats of its layer (its pool is the whole layer, 4096, which
+    no shortlist serves); the memory search takes 1 KNN over the bits of its
+    layer, followed by one statement that reads the exact distance of the
+    shortlisted documents. The memory floats are not scanned, unless its pool
+    holds two documents at exactly the same distance: that layer is then
+    scanned after all. The vault fixture has such a pair in its memory layer
+    (two documents with the query's own vector), so its count is 2 float
+    scans; the same vault without the pair scans the wiki floats only;
   - layout 2, vectors stored per layer: 2 KNN over the floats, each inside
-    one layer's partition and for a pool of 20;
+    one layer's partition, for a pool of 4096 (wiki) and 20 (memory);
   - layout 1, an index from before that: 1 KNN over every layer, shared by
     both searches.
 
@@ -663,6 +665,34 @@ class HookSingleScanTest(VaultCase):
         self.assertEqual(spy.scans, self.SCANS_SHARED)
         self.assertEqual(spy.count(LAYER_SQL), self.IN_A_LAYER)
 
+    #: (way, pool, layer) of every candidate read of one prompt: "scan" is the
+    #: float KNN (_knn), "bits" the shortlist (_knn_shortlist).
+    HOOK_POOLS = [("scan", 4096, "wiki"), ("scan", 20, "memory")]
+
+    def test_hook_asks_each_layer_its_own_pool(self):
+        """The wiki pool is the whole layer (4096 covers it), the memory pool
+        stays 20. The hook passes no pool: the default per layer is in
+        _kbindex.layer_pool, so kb-eval scores what the hook injects."""
+        seen: list = []
+        real_knn, real_short = _kbindex._knn, _kbindex._knn_shortlist
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append(("scan", pool, layer))
+            return real_knn(conn, blob, pool, layer)
+
+        def short(conn, blob, pool, layer, shortlist):
+            seen.append(("bits", pool, layer))
+            return real_short(conn, blob, pool, layer, shortlist)
+
+        spy = IndexSpy()
+        with self._env(), spy.watch(), patch.object(_kbindex, "_knn", knn), \
+                patch.object(_kbindex, "_knn_shortlist", short):
+            ctx = self._context(self._run_hook())
+        self.assertIn("KennisBank-wiki", ctx)
+        self.assertIn("KennisBank-geheugen", ctx)
+        self.assertEqual(seen, self.HOOK_POOLS)
+        self.assertEqual(spy.opens, 1)
+
     def test_hook_does_not_load_kb_recall_a_second_time(self):
         loads: list = []
         real = importlib.util.spec_from_file_location
@@ -806,6 +836,9 @@ class _OldLayout:
     COUNTS_APART = 2
     SCANS_SHARED = (1, 0, 0)
     IN_A_LAYER = 0
+    #: One KNN over every layer for both searches, with the pool of v0.41.0:
+    #: max(k * 4, 20, documents) = 20 for these 14 documents.
+    HOOK_POOLS = [("scan", 20, None)]
 
 
 #: The conditions of the measured setting as shipped, and lifted for a
@@ -817,12 +850,14 @@ LIFTED = {"SHORTLIST_MIN_DIM": DIM, "SHORTLIST_MIN_LAYER": 0}
 
 class _BitLayout:
     """The same tests on an index of layout 3, the one the module under test
-    makes. Each search takes its candidates from the bit vectors of its layer
-    and reads the exact distance of those: no float vector is scanned."""
+    makes. The memory search takes its candidates from the bit vectors of its
+    layer and reads the exact distance of those. The wiki search scans the
+    floats of its layer: its pool is the whole layer (_kbindex.LAYER_POOLS),
+    and no shortlist of 200 serves a pool of 4096."""
 
     LAYOUT = 3
     KNN_SHARED = 2
-    SCANS_SHARED = (0, 2, 2)
+    SCANS_SHARED = (1, 1, 1)
 
     def setUp(self):
         lifted = patch.multiple(_kbindex, **LIFTED)
@@ -839,12 +874,14 @@ class _BitLayoutVault(_BitLayout):
     """The vault fixture on layout 3. Its memory layer holds two documents
     with exactly the query's vector (m-retracted and m-superseded), a tie the
     shortlist cannot order, so the memory search scans the floats of its
-    layer after its shortlist. The wiki search does not."""
+    layer after its shortlist. The wiki search scans its floats anyway (the
+    pool of the whole layer)."""
 
     KNN_SHARED = 3
-    SCANS_SHARED = (1, 2, 2)
+    SCANS_SHARED = (2, 1, 1)
     KNN_APART = 3
     IN_A_LAYER = 3
+    HOOK_POOLS = [("scan", 4096, "wiki"), ("bits", 20, "memory"), ("scan", 20, "memory")]
 
     def untie(self) -> None:
         """Give m-superseded a vector of its own, next to the query's."""
@@ -874,7 +911,7 @@ class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
 
     def test_as_shipped_this_small_index_is_scanned(self):
         lifted = self._pair(memo=_kbindex.SearchMemo(self.conn))
-        self.assertEqual(self._scans(), (0, 2, 2))
+        self.assertEqual(self._scans(), (1, 1, 1))
         self.statements.clear()
         with self.shipped():
             self.assertEqual(self._pair(memo=_kbindex.SearchMemo(self.conn)), lifted)
@@ -883,12 +920,12 @@ class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
 
 class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
 
-    def test_without_a_tie_in_a_pool_no_float_vector_is_scanned(self):
+    def test_without_a_tie_in_a_pool_only_the_wiki_floats_are_scanned(self):
         self.untie()
         spy = IndexSpy()
         with spy.watch():
             on = self._shared_hits(PROMPT, "minmax")
-        self.assertEqual((spy.opens, spy.scans), (1, (0, 2, 2)))
+        self.assertEqual((spy.opens, spy.scans), (1, (1, 1, 1)))
         self.assertTrue(on[0] and on[1])
         with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": "0"}):
             self.assertEqual(self._shared_hits(PROMPT, "minmax"), on)
@@ -919,15 +956,16 @@ class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
 
 class HookSingleScanBitLayoutTest(_BitLayoutVault, HookSingleScanTest):
 
-    def test_hook_without_a_tie_in_a_pool_scans_no_float_vector(self):
+    def test_hook_without_a_tie_in_a_pool_scans_only_the_wiki_floats(self):
         self.untie()
         spy = IndexSpy()
         with self._env(), spy.watch():
             ctx = self._context(self._run_hook())
         self.assertIn("KennisBank-wiki", ctx)
         self.assertIn("KennisBank-geheugen", ctx)
-        self.assertEqual((spy.opens, spy.scans), (1, (0, 2, 2)),
-                         "one connection; 2 bit scans, 2 reads of exact distances")
+        self.assertEqual((spy.opens, spy.scans), (1, (1, 1, 1)),
+                         "one connection; the wiki floats, the memory bits and "
+                         "one read of their exact distances")
         with self._env(KB_LAYER_SHORTLIST="0"):
             self.assertEqual(self._context(self._run_hook()), ctx)
 

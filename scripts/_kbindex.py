@@ -775,7 +775,8 @@ def _minmax(values: dict) -> dict:
 
 #: Candidate pool of a single-layer search on an index of layout 2 or 3: the
 #: nearest documents of the layer, this many. Both the vector arm and the
-#: lexical arm are cut at it.
+#: lexical arm are cut at it. LAYER_POOL_FLOOR is the pool of every layer that
+#: LAYER_POOLS below does not name: the memory layer.
 #:
 #: The pool decides more than cost. "minmax" scales every score between the
 #: best and the worst candidate, and "rrf" ranks within it, so another pool is
@@ -790,11 +791,32 @@ def _minmax(values: dict) -> dict:
 #: with it another scale.
 LAYER_POOL_FLOOR = 20
 
+#: The pool of a layer that does not take LAYER_POOL_FLOOR, by decision on a
+#: measurement: kb-eval on 1553 labelled questions of a real vault (619 wiki
+#: and 12,210 memory documents, 2560 dimensions), k=5 and a re-run at k=3.
+#:
+#: - wiki: the whole layer. VEC0_MAX_K is the most one KNN may ask, and a KNN
+#:   inside a partition returns the layer when the layer is smaller, so this
+#:   is "every article", up to 4096. With the pool of 20 the wiki layer lost 4
+#:   questions and gained 1 at hit@1 against v0.41.0, and injected 51 articles
+#:   that only the keyword arm had found, without a cosine, every one of them
+#:   of a true cosine below 0.50. With the whole layer: 1 gained, none lost at
+#:   hit@1, hit@3 the same, no such article, about 12 ms more per search.
+#:   Such a pool is never served from the bit shortlist (SHORTLIST_PER_POOL),
+#:   so the wiki layer scans its floats on every layout, also above
+#:   SHORTLIST_MIN_LAYER.
+#: - memory (not in the table): the floor of 20. The same results as v0.41.0
+#:   on 1224 of 1224 questions; a pool of 4096 returned the same lists, cost
+#:   about 91 ms more and would turn the bit shortlist off.
+LAYER_POOLS = {"wiki": VEC0_MAX_K}
 
-def layer_pool(k: int) -> int:
+
+def layer_pool(k: int, layer: "str | None" = None) -> int:
     """How many candidates a single-layer search takes from its layer: the
-    floor (or ``KB_LAYER_POOL``), and never fewer than the k hits asked."""
-    pool = LAYER_POOL_FLOOR
+    layer's own default (LAYER_POOLS, else LAYER_POOL_FLOOR), or
+    ``KB_LAYER_POOL`` for every layer when that is a whole number above 0;
+    never fewer than the k hits asked, never more than VEC0_MAX_K."""
+    pool = LAYER_POOLS.get(layer, LAYER_POOL_FLOOR)
     raw = os.environ.get("KB_LAYER_POOL", "")
     if raw:
         try:
@@ -858,6 +880,7 @@ SHORTLIST_MIN_DIM = 2560
 #: of 200 for none (on average 74% of it). So a pool is served from the
 #: shortlist only when the shortlist is at least this many times as large;
 #: any other pool is read by scanning the floats of the layer. That covers
+#: the wiki layer, whose pool is the whole layer (LAYER_POOLS),
 #: ``KB_LAYER_POOL`` above 20, a k above 20 (scripts/dev/rerank-ceiling.py
 #: and rank-factors.py ask the memory layer for 50 hits), ``pool=`` on
 #: search() and a ``KB_LAYER_SHORTLIST`` below 200. To serve a larger pool
@@ -1123,11 +1146,16 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     layer, see SCHEMA_VERSION) a search that names exactly one layer stays
     inside it:
 
-      - the KNN reads that layer's partition only, and takes layer_pool(k)
-        candidates from it (``pool`` overrides the number): 20 for every k up
-        to 20, and never fewer than k. A pool over the whole corpus is no
-        longer needed to keep a small layer from being crowded out by a large
-        one (TASK-10): nothing else is in the scan.
+      - the KNN reads that layer's partition only, and takes
+        layer_pool(k, layer) candidates from it, never fewer than k. The
+        default differs per layer (LAYER_POOLS, measured with kb-eval):
+        the wiki layer takes the whole layer (4096, which a partition of
+        fewer articles answers with all of them), every other layer 20 for
+        every k up to 20. ``KB_LAYER_POOL`` in the environment, a whole
+        number above 0, sets the pool of every layer at once (as evaluation
+        scripts set it); ``pool`` on the call overrides both. A pool over the
+        whole corpus is no longer needed to keep a small layer from being
+        crowded out by a large one (TASK-10): nothing else is in the scan.
       - on layout 3 those candidates can come from the bit vectors: the
         layer_shortlist() documents (200) nearest by bits, of which the exact
         distance is then read, and the nearest of those fill the pool (see
@@ -1140,7 +1168,9 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
             vectors: on a smaller one the scan is as fast or faster;
           * a shortlist of at least SHORTLIST_PER_POOL (10) times the pool:
             200 for the pool of 20. A larger pool is never filled from a
-            shortlist that was not measured for it.
+            shortlist that was not measured for it, and that includes the
+            whole-layer pool of the wiki layer: a wiki search scans its
+            floats, however large the layer.
 
         In every other case the search scans the floats of the layer, as on
         layout 2, and the result is exact. So it does with
@@ -1160,17 +1190,26 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         hook): nothing. Same documents, same order, same scores.
       - "minmax" and "rrf": the score is relative to the pool, which is now
         that layer's pool. The best hit of the layer scores as the best hit,
-        where before a nearer document of another layer could set the scale;
-        a document outside the pool gets no vector credit at all.
+        where before a nearer document of another layer could set the scale.
+        That holds for the wiki layer too, whose pool is the whole layer: its
+        ranking (the wiki block of the prompt hook, "minmax") still differs
+        from v0.41.0, because the min-max scale and the lexical ranks now
+        run over the articles only, not over every layer.
       - any fusion WITH a lexical arm: only the pool's best keyword matches of
         the layer are keyword hits (and pass ``min_cos`` on their words),
-        where before up to 4096 matches of every layer were. A keyword hit
-        outside the vector pool has no cosine (``cos`` is None).
+        where before up to 4096 matches of every layer were. For the wiki
+        layer that is every keyword match of the layer (up to 4096). In a
+        pool smaller than the layer (the memory layer, ``KB_LAYER_POOL``, or
+        ``pool``) a keyword hit outside the vector pool gets no vector credit
+        and has no cosine (``cos`` is None).
       - "cos" with a lexical arm (``KB_WIKI_FUSION=cos``, or ``KB_MEMORY_FTS=1``
-        with "cos"): such a hit is scored at the lowest cosine in the pool.
-        That was a low number when the pool was the corpus; in a pool of 20 it
-        is the cosine of the 20th nearest document, a high number that says
-        nothing about the hit. Use "cos" without a lexical arm.
+        with "cos"): a keyword hit outside the vector pool is scored at the
+        lowest cosine in the pool. That was a low number when the pool was the
+        corpus; in a pool of 20 it is the cosine of the 20th nearest document,
+        a high number that says nothing about the hit. In the wiki layer, whose
+        pool is the layer (up to 4096 articles), every keyword hit is in the
+        vector pool and scores its own cosine, as in v0.41.0. Use "cos"
+        without a lexical arm on a layer with a pool of 20.
 
     A search over several layers, over all of them (``layers=None``), or on an
     index of layout 1 runs what it always ran: one KNN over every stored
@@ -1197,7 +1236,7 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         # De total-term blijft: die voorkomt layer-starvation (TASK-10).
         limit = min(max(k * 4, 20, total), VEC0_MAX_K)
     elif pool is None:
-        limit = layer_pool(k)
+        limit = layer_pool(k, layer)
     else:
         # Never below k: a smaller pool would return fewer hits than asked.
         limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)

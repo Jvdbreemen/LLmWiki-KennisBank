@@ -25,6 +25,11 @@ What these tests pin:
     measured). For any larger pool the search falls back to the exact scan of
     the layer (``KB_LAYER_POOL=50`` or 4096, ``pool=``, a k above 20): a pool
     is never silently filled with what a too-small shortlist happens to hold;
+  - the pool of each layer as shipped (``LAYER_POOLS``): the wiki layer
+    takes the whole layer, which no shortlist serves, so a wiki search scans
+    its floats; the memory layer keeps the pool of 20 and takes the bits.
+    The tests of the mechanism empty that table and use the fixture's wiki
+    layer as a second layer with the pool of 20;
   - ``KB_LAYER_SHORTLIST=0`` turns the shortlist off, a positive number sets
     its size, anything else is ignored;
   - nothing changes for a search over several layers or over all of them, nor
@@ -71,6 +76,8 @@ RESCORE_SQL = "vec_distance_L2(embedding"
 LAYER_SQL = "AND layer ="
 SIZE_SQL = "FROM vec_docs_chunks"
 ENV_KEYS = ("KB_LAYER_SHORTLIST", "KB_LAYER_POOL", "KB_MEMORY_FTS")
+#: The pool of each layer as shipped: the wiki layer takes the whole layer.
+SHIPPED_POOLS = dict(_kbindex.LAYER_POOLS)
 
 
 def _corpus(seed: int = 7, n_wiki: int = 40, n_memory: int = 160, dim: int = DIM) -> list:
@@ -169,8 +176,11 @@ class EnvCase(unittest.TestCase):
 
     #: The conditions of the measured setting, lifted so that a fixture of 64
     #: dimensions and 40 to 160 documents a layer shows the mechanism.
-    #: {} = the constants as shipped.
-    SETTING = {"SHORTLIST_MIN_DIM": 8, "SHORTLIST_MIN_LAYER": 0}
+    #: ``LAYER_POOLS`` is emptied with them: as shipped the wiki layer takes
+    #: the whole layer as its pool, which no shortlist serves, and the tests
+    #: of the mechanism use the fixture's wiki layer as a second layer with
+    #: the pool of 20. {} = the constants as shipped.
+    SETTING = {"SHORTLIST_MIN_DIM": 8, "SHORTLIST_MIN_LAYER": 0, "LAYER_POOLS": {}}
 
     def setUp(self):
         patcher = patch.dict(os.environ)
@@ -452,9 +462,9 @@ class MeasuredSettingTest(IndexCase):
         return trace.scans(), hits
 
     def lifted(self, **over):
-        """Both conditions lifted for this 64-dimensional fixture, except
-        what ``over`` sets."""
-        setting = {"SHORTLIST_MIN_DIM": DIM, "SHORTLIST_MIN_LAYER": 0}
+        """Both conditions lifted for this 64-dimensional fixture, and every
+        layer at the pool of 20, except what ``over`` sets."""
+        setting = {"SHORTLIST_MIN_DIM": DIM, "SHORTLIST_MIN_LAYER": 0, "LAYER_POOLS": {}}
         setting.update(over)
         return patch.multiple(_kbindex, **setting)
 
@@ -538,6 +548,38 @@ class MeasuredSettingTest(IndexCase):
         trace = self.trace(self.v3)
         _kbindex.search(self.v3, layers=("memory",), **case)
         self.assertEqual(trace.count(SIZE_SQL), 0, "as shipped: the dimension said no")
+
+    def test_the_wiki_pool_is_the_layer_and_is_never_served_from_the_bits(self):
+        """The pools as shipped (``_kbindex.LAYER_POOLS``): the wiki layer
+        takes the whole layer, which no shortlist of 200 can serve, so it
+        scans its floats even where dimension and size would allow the bits.
+        The memory layer keeps the pool of 20 and takes the bits."""
+        seen = []
+        real_knn, real_short = _kbindex._knn, _kbindex._knn_shortlist
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append(("scan", pool, layer))
+            return real_knn(conn, blob, pool, layer)
+
+        def short(conn, blob, pool, layer, shortlist):
+            seen.append(("bits", pool, layer))
+            return real_short(conn, blob, pool, layer, shortlist)
+
+        with self.lifted(LAYER_POOLS=SHIPPED_POOLS), patch.object(_kbindex, "_knn", knn), \
+                patch.object(_kbindex, "_knn_shortlist", short):
+            for text in ("", "alpha golf"):
+                with self.subTest(text=text):
+                    seen.clear()
+                    wiki_case = dict(layers=("wiki",), k=3, fusion="minmax", query_text=text)
+                    scans, wiki = self._scans(self.v3, **wiki_case)
+                    self.assertEqual(scans, (1, 0, 0))
+                    self.assertEqual(wiki, _kbindex.search(
+                        self.v2, query_vector=self.queries[0], **wiki_case))
+                    scans, _memory = self._scans(self.v3, layers=("memory",), k=3,
+                                                 fusion="cos")
+                    self.assertEqual(scans, (0, 1, 1))
+                    self.assertEqual(seen, [("scan", 4096, "wiki"), ("scan", 4096, "wiki"),
+                                            ("bits", 20, "memory")])
 
     def test_a_size_that_cannot_be_read_means_the_exact_scan(self):
         """The list of chunks is sqlite-vec's own table. Where it cannot be
@@ -626,6 +668,35 @@ class RealShapeTest(EnvCase):
         hits = _kbindex.search(self.conn, **case)
         self.assertEqual(trace.scans(), (1, 0, 0))
         self.assertEqual(hits[0]["path"], "wiki/w0000.md")
+
+    def test_each_layer_takes_its_own_pool(self):
+        """As the prompt hook asks (wiki k=3 minmax, memory k=3 cos): the wiki
+        search scans its layer for a pool of 4096, which holds the whole small
+        layer; the memory search takes its pool of 20 from a shortlist of 200."""
+        seen = []
+        real_knn, real_short = _kbindex._knn, _kbindex._knn_shortlist
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append(("scan", pool, layer))
+            return real_knn(conn, blob, pool, layer)
+
+        def short(conn, blob, pool, layer, shortlist):
+            seen.append(("bits", pool, layer, shortlist))
+            return real_short(conn, blob, pool, layer, shortlist)
+
+        with patch.object(_kbindex, "_knn", knn), \
+                patch.object(_kbindex, "_knn_shortlist", short):
+            wiki = _kbindex.search(self.conn, query_vector=self.query, layers=("wiki",),
+                                   k=3, fusion="minmax", query_text="real shape")
+            memo = _kbindex.SearchMemo(self.conn)
+            memory = _kbindex.search(self.conn, query_vector=self.query,
+                                     layers=("memory",), k=3, fusion="cos", memo=memo)
+        self.assertEqual(seen, [("scan", 4096, "wiki"), ("bits", 20, "memory", 200)])
+        self.assertEqual(wiki[0]["path"], "wiki/w0000.md")
+        self.assertEqual(memory[0]["path"], "memory/m0000.md")
+        rows = _kbindex._knn(self.conn, _kbindex._serialize(_kbindex.unit(self.query)),
+                             4096, "wiki")
+        self.assertEqual(len(rows), self.N_WIKI, "the pool of 4096 is the whole layer")
 
     def test_a_larger_pool_on_the_large_layer_is_scanned(self):
         trace = self.trace(self.conn)
