@@ -181,13 +181,15 @@ def _shared_holder() -> "_SharedRead | None":
 
 @contextlib.contextmanager
 def shared_index():
-    """One index connection and one KNN scan for everything in the block.
+    """One index connection for everything in the block, and no scan twice.
 
     The prompt hook asks three things of the index for one prompt: can it
     enforce the gate (index_is_gated), the wiki hits, the memory hits. Each
     used to open its own read-only connection, and both searches ran the same
     brute-force KNN over every stored vector. Inside this block they share one
-    connection, one read of the embed_id and unit_norm stamps, and one KNN::
+    connection, one read of the embed_id and unit_norm stamps, and the KNN
+    rows: on an index that stores its vectors per layer (layout 2) each search
+    scans its own layer only, on an older index one scan serves both::
 
         with kb_recall.shared_index():
             if kb_recall.index_is_gated():

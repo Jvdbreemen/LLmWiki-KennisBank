@@ -45,6 +45,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Tests: `tests/test_vec_layout.py` (32), with a layout 1 fixture built from the frozen v0.41.0 statements in
   `tests/_legacy_index.py`.
 
+- **A search for one layer reads that layer only (index layout 2).**
+  `_kbindex.search` with exactly one layer, on an index of layout 2, runs its KNN inside that layer's partition
+  (`... AND layer = ?`) and takes a small candidate pool from it: `_kbindex.layer_pool(k)` = `max(4 * k, 20)`, capped
+  at 4096 (`LAYER_POOL_PER_HIT`, `LAYER_POOL_FLOOR`). The pool over the whole corpus that kept a small layer from being
+  crowded out is not needed there, and neither is the document count. The lexical arm of such a search is restricted
+  to the same layer with a join on `docs`; the memory layer still has no lexical arm unless `KB_MEMORY_FTS=1`.
+  `SearchMemo` keeps KNN rows per layer, so the prompt hook now runs two small scans on its one connection (wiki,
+  memory) where it ran one large scan on layout 1.
+  **What stays the same:** an index of layout 1 runs the statements it always ran and returns the same rows
+  (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`); a search over several layers or over all of them
+  (`kb-mcp`, `kb-presearch`, `kb-ask`) is unchanged on both layouts; with fusion `cos` (the memory block of the prompt
+  hook) a single-layer search returns the same documents, order and scores as before.
+  **What changes, and is not evaluated yet:** with fusion `minmax` (the wiki block of the prompt hook) and `rrf`, the
+  score of a single-layer search is relative to that layer's pool of 20 instead of to as many as 4096 candidates of
+  every layer. The vector arm now spans the best to the 20th article, and the lexical arm ranks at most 20 articles
+  instead of at most 4096 documents, so one lexical rank is worth up to 0.3/19 where it could be worth as little as
+  0.3/4095: keywords can weigh more in the order of the wiki hits. No weight or threshold was changed. Run
+  `kb-eval.py` on both layers before deploying; `KB_LAYER_POOL=<n>` (or `pool=` on `search()`) sets the pool for such
+  a measurement. kb-eval asks 5 hits and the hook 3: both get the pool of 20, so the eval scores what the hook injects.
+  **Also fixed by it:** above 4096 documents the old pool could no longer cover the corpus, and a layer whose
+  documents all ranked beyond the nearest 4096 came back empty. A partition cannot be crowded out.
+  `_experience.experience_hits` passes `pool=4096` and so keeps the pool it had: a projection mixes statuses in one
+  layer, and the status filter runs after the search.
+  Measured per prompt (wiki search plus memory search, fresh connection, vec0 loaded) on a synthetic index of 619 wiki
+  and 12,210 memory vectors of 2560 dimensions, 30 queries, interleaved, while a firmware build was running: v0.41.0
+  932 ms median (repeat: 927), one shared scan on layout 1 514 ms, per layer on layout 2 382 ms. The wiki scan is
+  30 ms; the memory scan is 323 ms of the 382, because the memory layer is 95% of the vectors. Random vectors say
+  nothing about result quality.
+  Tests: `tests/test_layer_search.py` (29); `tests/test_recall_shared_index.py` now runs every class on both layouts.
+
 ## [0.41.0] - 2026-12-07
 
 ### Added

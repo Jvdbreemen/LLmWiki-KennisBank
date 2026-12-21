@@ -566,30 +566,83 @@ def _minmax(values: dict) -> dict:
     return {k: (v - lo) / (hi - lo) for k, v in values.items()}
 
 
-def _knn(conn: sqlite3.Connection, blob: bytes, pool: int) -> list:
-    """The vector arm: brute-force vec0 KNN, (doc_id, L2 distance) rows."""
+#: Candidate pool of a single-layer search on a layout 2 index: this many
+#: nearest documents of the layer per requested hit, and never fewer than the
+#: floor. Both the vector arm and the lexical arm are cut at it.
+#:
+#: The pool decides more than cost. "minmax" scales every score between the
+#: best and the worst candidate, and "rrf" ranks within it, so another pool is
+#: another scoring: change it only with kb-eval next to it. ``KB_LAYER_POOL``
+#: in the environment, or ``pool=`` on search(), sets it for a measurement.
+#:
+#: The floor is what keeps the eval honest: kb-eval asks for 5 hits where the
+#: prompt hook asks for 3, and both land on 20.
+LAYER_POOL_PER_HIT = 4
+LAYER_POOL_FLOOR = 20
+
+
+def layer_pool(k: int) -> int:
+    """How many candidates a single-layer search takes from its layer."""
+    raw = os.environ.get("KB_LAYER_POOL", "")
+    if raw:
+        try:
+            if int(raw) > 0:
+                return min(int(raw), VEC0_MAX_K)
+        except ValueError:
+            pass  # not a number: the default below
+    return min(max(int(k) * LAYER_POOL_PER_HIT, LAYER_POOL_FLOOR), VEC0_MAX_K)
+
+
+def _single_layer(layers) -> "str | None":
+    """The layer, when the caller asked for exactly one; otherwise None."""
+    if layers is None or isinstance(layers, str):
+        return None
+    names = set(layers)
+    if len(names) != 1:
+        return None
+    name = next(iter(names))
+    return name if isinstance(name, str) else None
+
+
+def _knn(conn: sqlite3.Connection, blob: bytes, pool: int,
+         layer: "str | None" = None) -> list:
+    """The vector arm: brute-force vec0 KNN, (doc_id, L2 distance) rows.
+
+    With ``layer`` the scan stays inside that layer's partition (layout 2
+    only: an older table has no such column). Without it every stored vector
+    is read, on either layout.
+    """
+    if layer is None:
+        return conn.execute(
+            "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
+            "ORDER BY distance LIMIT ?",
+            (blob, pool)).fetchall()
     return conn.execute(
         "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
-        "ORDER BY distance LIMIT ?",
-        (blob, pool)).fetchall()
+        "AND layer = ? ORDER BY distance LIMIT ?",
+        (blob, layer, pool)).fetchall()
 
 
 class SearchMemo:
     """What several search() calls on ONE connection may compute once.
 
     The prompt hook searches the same index twice with the same query vector,
-    once per layer. Three things in search() do not depend on the layer, the
-    statuses, the floor or the fusion mode: the document count, the unit_norm
-    flag, and the KNN rows -- the KNN SQL has no layer filter, the layers are
-    separated afterwards in Python. A memo keeps those three, so the second
-    search skips the scan (the expensive part: every stored vector is read)
-    instead of repeating it.
+    once per layer. What search() reads that does not depend on the statuses,
+    the floor or the fusion mode is kept here: the table layout, the document
+    count, the unit_norm flag, and the KNN rows.
+
+    What that saves depends on the layout of the index. On layout 1 the KNN
+    has no layer filter, so the wiki search and the memory search ask the very
+    same question and the second one skips the scan (the expensive part: every
+    stored vector is read). On layout 2 each layer has a scan of its own, a
+    small one, and the memo saves the repeated stamps and any repeated search.
 
     The result cannot differ from a search without a memo, by construction:
 
-      - KNN rows are kept per (query blob, pool). The pool is the LIMIT, and it
-        depends on k; a search with another k or another query vector runs its
-        own KNN and never reads rows of a query it did not ask.
+      - KNN rows are kept per (query blob, pool, layer). The pool is the LIMIT,
+        and it depends on k; a search with another k, another query vector or
+        another layer runs its own KNN and never reads rows of a query it did
+        not ask.
       - The memo holds its connection and search() refuses a memo of another
         one, so rows of one database never answer a query on another.
 
@@ -600,8 +653,14 @@ class SearchMemo:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         self._total = None
+        self._layout = None
         self._meta: dict = {}
         self._knn: dict = {}
+
+    def layout(self) -> int:
+        if self._layout is None:
+            self._layout = vec_layout(self.conn)
+        return self._layout
 
     def total(self) -> int:
         if self._total is None:
@@ -613,16 +672,17 @@ class SearchMemo:
             self._meta[key] = meta_get(self.conn, key)
         return self._meta[key]
 
-    def knn(self, blob: bytes, pool: int) -> list:
-        key = (blob, pool)
+    def knn(self, blob: bytes, pool: int, layer: "str | None" = None) -> list:
+        key = (blob, pool, layer)
         if key not in self._knn:
-            self._knn[key] = _knn(self.conn, blob, pool)
+            self._knn[key] = _knn(self.conn, blob, pool, layer)
         return self._knn[key]
 
 
 def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
            k: int = 8, layers=None, statuses=("current",), min_cos: float = 0.0,
-           fusion: str = "rrf", memo: "SearchMemo | None" = None) -> list:
+           fusion: str = "rrf", memo: "SearchMemo | None" = None,
+           pool: "int | None" = None) -> list:
     """Hybride zoek: vec0 KNN + FTS5, gefuseerd met RRF.
 
     `min_cos` is een relevantie-ondergrens op de COSINUS, niet op de
@@ -652,19 +712,55 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         genormaliseerde score ooit een gate worden.
 
     ``memo`` (optional, see SearchMemo) lets a caller that searches the same
-    connection more than once reuse the document count, the unit_norm flag
-    and the KNN rows. None, the default, runs every statement itself. The
-    rows returned are the same either way.
+    connection more than once reuse the table layout, the document count, the
+    unit_norm flag and the KNN rows. None, the default, runs every statement
+    itself. The rows returned are the same either way.
+
+    ONE layer or several. On an index of layout 2 (vectors stored per layer,
+    see SCHEMA_VERSION) a search that names exactly one layer stays inside it:
+
+      - the KNN reads that layer's partition only, and takes layer_pool(k)
+        candidates from it (``pool`` overrides the number). A pool over the
+        whole corpus is no longer needed to keep a small layer from being
+        crowded out by a large one (TASK-10): nothing else is in the scan.
+      - the lexical arm is restricted to the same layer. Its LIMIT is the
+        pool, and a pool this small, taken over every layer, could hold no
+        document of the requested layer at all.
+      - the pool is cut BEFORE the status filter. kb-index.db holds current
+        documents only; a caller whose layer mixes statuses passes a ``pool``
+        that covers the layer (see _experience.experience_hits).
+
+    The documents found are the nearest of the layer either way, and with
+    fusion "cos" the scores are the same as before. With "minmax" and "rrf"
+    the score is relative to the pool, which is now that layer's pool: the
+    best hit of the layer scores as the best hit, where before a nearer
+    document of another layer could set the scale.
+
+    A search over several layers, over all of them (``layers=None``), or on an
+    index of layout 1 is exactly what it was: one KNN over every stored
+    vector, a pool over the whole corpus, layers sorted out afterwards.
+    ``pool`` is ignored there.
     """
     if memo is not None and memo.conn is not conn:
         raise ValueError("SearchMemo belongs to another connection")
-    total = count(conn) if memo is None else memo.total()
-    # vec0 accepteert maximaal k=4096; daarboven gooit de MATCH-query een
-    # OperationalError die buiten de FTS-try valt en recall stil op [] zet.
-    # De total-term blijft: die voorkomt layer-starvation (TASK-10).
-    pool = min(max(k * 4, 20, total), VEC0_MAX_K)
+    layer = _single_layer(layers)
+    if layer is not None:
+        layout = vec_layout(conn) if memo is None else memo.layout()
+        if layout < 2:
+            layer = None  # an older index: no partition to stay inside
+    if layer is None:
+        total = count(conn) if memo is None else memo.total()
+        # vec0 accepteert maximaal k=4096; daarboven gooit de MATCH-query een
+        # OperationalError die buiten de FTS-try valt en recall stil op [] zet.
+        # De total-term blijft: die voorkomt layer-starvation (TASK-10).
+        limit = min(max(k * 4, 20, total), VEC0_MAX_K)
+    elif pool is None:
+        limit = layer_pool(k)
+    else:
+        limit = min(max(int(pool), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
-    vec_rows = _knn(conn, blob, pool) if memo is None else memo.knn(blob, pool)
+    vec_rows = (_knn(conn, blob, limit, layer) if memo is None
+                else memo.knn(blob, limit, layer))
     vec_ranking = [r[0] for r in vec_rows]
     cos_by_id = {r[0]: _cosine_from_l2(r[1]) for r in vec_rows}
     rankings = [vec_ranking]
@@ -680,14 +776,24 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # docs/research/embedding-model-sweep-2026-08.md.
     #
     # KB_MEMORY_FTS=1 restores the old behaviour for re-measurement.
-    memory_only = tuple(layers or ()) == ("memory",)
+    memory_only = tuple(layers or ()) == ("memory",) or layer == "memory"
     fts_allowed = (not memory_only) or os.environ.get("KB_MEMORY_FTS", "") == "1"
     expr = fts_expr(query_text) if fts_allowed else ""
     if expr:
         try:
-            fts_ranking = [r[0] for r in conn.execute(
-                "SELECT rowid FROM fts_docs WHERE fts_docs MATCH ? ORDER BY rank LIMIT ?",
-                (expr, pool)).fetchall()]
+            if layer is None:
+                fts_rows = conn.execute(
+                    "SELECT rowid FROM fts_docs WHERE fts_docs MATCH ? "
+                    "ORDER BY rank LIMIT ?", (expr, limit)).fetchall()
+            else:
+                # The best keyword matches OF THIS LAYER. Without the join the
+                # LIMIT would be spent on whichever layer matches best.
+                fts_rows = conn.execute(
+                    "SELECT fts_docs.rowid FROM fts_docs "
+                    "JOIN docs ON docs.doc_id = fts_docs.rowid "
+                    "WHERE fts_docs MATCH ? AND docs.layer = ? "
+                    "ORDER BY fts_docs.rank LIMIT ?", (expr, layer, limit)).fetchall()
+            fts_ranking = [r[0] for r in fts_rows]
             rankings.append(fts_ranking)
             fts_ids = set(fts_ranking)
         except sqlite3.OperationalError:

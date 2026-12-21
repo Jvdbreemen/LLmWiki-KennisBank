@@ -1,16 +1,25 @@
-"""One index connection and one KNN scan per prompt.
+"""One index connection per prompt, and no scan twice.
 
 The prompt hook searches kb-index.db twice with the same query vector: the wiki
 block and the memory block. Each search used to open its own read-only
 connection, a third one answered index_is_gated(), and both searches ran the
-same brute-force vec0 KNN. ``kb-recall.shared_index()`` lets the hook do all of
-it on one connection with one KNN.
+same brute-force vec0 KNN over every layer. ``kb-recall.shared_index()`` lets
+the hook do all of it on one connection.
 
 The contract these tests pin is OUTPUT IDENTITY, not speed: inside the shared
 block wiki_hits() and memory_hits() must return exactly what they return
 outside it (order, score, cos, fts), for every fusion mode and with or without
-query text. Speed is then a matter of counting: connections opened on
-kb-index.db and KNN statements run, 1 and 1 where it was 3 and 2.
+query text. Speed is then a matter of counting connections opened on
+kb-index.db and KNN statements run. Per prompt that was 3 and 2. It is 1 and,
+depending on the layout of the index (see tests/test_vec_layout.py):
+
+  - layout 2, vectors stored per layer: 2 KNN, each inside one layer's
+    partition and for a pool of 20;
+  - layout 1, an index from before that: 1 KNN over every layer, shared by
+    both searches.
+
+Every test class runs on both layouts; the ``...OldLayoutTest`` classes are
+the same tests on an index built from the frozen v0.41.0 statements.
 
 Real index, fake 4-dim vectors, no embedding model.
 """
@@ -33,6 +42,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import _kbindex  # noqa: E402
+from tests import _legacy_index as legacy  # noqa: E402
 
 DIM = 4
 EMBED_ID = "ollama:test"
@@ -41,6 +51,7 @@ PROMPT = "retrieval hook question about the index"
 # Needles for the statement trace. Chosen from the fixed part of each
 # statement: Python before 3.11 traces the SQL without its bound values.
 KNN_SQL = "FROM vec_docs WHERE embedding MATCH"
+LAYER_SQL = "AND layer ="
 META_SQL = "FROM meta WHERE key"
 COUNT_SQL = "count(*) FROM docs"
 
@@ -119,6 +130,13 @@ class IndexSpy:
 class VaultCase(unittest.TestCase):
     """A temporary vault with a real two-layer index and the files behind it."""
 
+    #: Layout of the index under test, and what a wiki search plus a memory
+    #: search with one query vector then cost on one shared connection.
+    LAYOUT = 2
+    KNN_SHARED = 2      # one scan per layer, each inside its partition
+    COUNTS_SHARED = 0   # the corpus size is not needed for a single layer
+    COUNTS_APART = 0
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kb-shared-"))
         self.vault = self.tmp / "vault"
@@ -131,35 +149,36 @@ class VaultCase(unittest.TestCase):
             os.environ.pop(key, None)
 
         conn = _kbindex.connect()
-        _kbindex.ensure_schema(conn, dim=DIM, embed_id=EMBED_ID)
+        upsert = legacy.make_index(conn, self.LAYOUT, DIM, EMBED_ID)
+        self.assertEqual(_kbindex.vec_layout(conn), self.LAYOUT)
         _kbindex.set_unit_norm(conn, True)
         for n, (stem, vector, body) in enumerate(WIKI_DOCS):
             path = self.vault / "02-wiki" / f"{stem}.md"
             path.write_text(f"# {stem}\n\n{body}\n", encoding="utf-8")
-            _kbindex.upsert(conn, path=str(path), layer="wiki", status="current",
-                            body=body, vector=vector, file_hash=f"w{n}",
-                            title=stem, created="2026-06-01")
+            upsert(conn, path=str(path), layer="wiki", status="current",
+                   body=body, vector=vector, file_hash=f"w{n}",
+                   title=stem, created="2026-06-01")
         for n, (stem, vector, body) in enumerate(MEMORY_DOCS):
             path = self.vault / "09-memory" / f"{stem}.md"
             path.write_text(_memory_md(stem, body), encoding="utf-8")
-            _kbindex.upsert(conn, path=str(path), layer="memory", status="current",
-                            body=body, vector=vector, file_hash=f"m{n}",
-                            title=stem, created="2026-06-01")
+            upsert(conn, path=str(path), layer="memory", status="current",
+                   body=body, vector=vector, file_hash=f"m{n}",
+                   title=stem, created="2026-06-01")
         # Stale index row: the index still says current, the file says
         # retracted. kb-recall drops it after the live status check.
         gone = self.vault / "09-memory" / "m-retracted.md"
         gone.write_text(_memory_md("m-retracted", "retrieval hook, withdrawn",
                                    status="retracted"), encoding="utf-8")
-        _kbindex.upsert(conn, path=str(gone), layer="memory", status="current",
-                        body="retrieval hook, withdrawn", vector=QUERY,
-                        file_hash="mr", title="m-retracted", created="2026-06-01")
+        upsert(conn, path=str(gone), layer="memory", status="current",
+               body="retrieval hook, withdrawn", vector=QUERY,
+               file_hash="mr", title="m-retracted", created="2026-06-01")
         # Not current in the index either: search() filters this one itself.
         old = self.vault / "09-memory" / "m-superseded.md"
         old.write_text(_memory_md("m-superseded", "retrieval hook, replaced",
                                   status="superseded"), encoding="utf-8")
-        _kbindex.upsert(conn, path=str(old), layer="memory", status="superseded",
-                        body="retrieval hook, replaced", vector=QUERY,
-                        file_hash="ms", title="m-superseded", created="2026-06-01")
+        upsert(conn, path=str(old), layer="memory", status="superseded",
+               body="retrieval hook, replaced", vector=QUERY,
+               file_hash="ms", title="m-superseded", created="2026-06-01")
         conn.close()
 
         import _embeddings as emb
@@ -184,18 +203,22 @@ class VaultCase(unittest.TestCase):
 class SearchMemoTest(unittest.TestCase):
     """_kbindex.search(memo=...): the same rows, fewer statements."""
 
+    LAYOUT = 2
+    KNN_SHARED = 2
+    COUNTS_SHARED = 0
+
     def setUp(self):
         self.conn = _kbindex.connect(":memory:")
-        _kbindex.ensure_schema(self.conn, dim=DIM, embed_id=EMBED_ID)
+        upsert = legacy.make_index(self.conn, self.LAYOUT, DIM, EMBED_ID)
         _kbindex.set_unit_norm(self.conn, True)
         for n, (stem, vector, body) in enumerate(WIKI_DOCS):
-            _kbindex.upsert(self.conn, path=f"{stem}.md", layer="wiki",
-                            status="current", body=body, vector=vector,
-                            file_hash=f"w{n}", title=stem, created="2026-06-01")
+            upsert(self.conn, path=f"{stem}.md", layer="wiki",
+                   status="current", body=body, vector=vector,
+                   file_hash=f"w{n}", title=stem, created="2026-06-01")
         for n, (stem, vector, body) in enumerate(MEMORY_DOCS):
-            _kbindex.upsert(self.conn, path=f"{stem}.md", layer="memory",
-                            status="current", body=body, vector=vector,
-                            file_hash=f"m{n}", title=stem, created="2026-06-01")
+            upsert(self.conn, path=f"{stem}.md", layer="memory",
+                   status="current", body=body, vector=vector,
+                   file_hash=f"m{n}", title=stem, created="2026-06-01")
         self.statements: list = []
         self.conn.set_trace_callback(self.statements.append)
 
@@ -227,17 +250,26 @@ class SearchMemoTest(unittest.TestCase):
                     self.assertTrue(plain[0] and plain[1], "vacuous fixture")
                     self.assertEqual(shared, plain)
 
-    def test_two_searches_share_one_knn_and_one_count(self):
+    def test_two_searches_share_what_they_have_in_common(self):
         self._pair()
         self.assertEqual(self._knn(), 2, "baseline: one KNN per search")
         self.statements.clear()
-        self._pair(memo=_kbindex.SearchMemo(self.conn))
-        self.assertEqual(self._knn(), 1)
+        memo = _kbindex.SearchMemo(self.conn)
+        self._pair(memo=memo)
+        # Layout 1: both searches ask the same question of every layer, 1 KNN.
+        # Layout 2: each asks its own layer, 2 KNN, and no corpus count at all.
+        self.assertEqual(self._knn(), self.KNN_SHARED)
         self.assertEqual(
-            sum(1 for s in self.statements if COUNT_SQL in s), 1)
+            sum(1 for s in self.statements if LAYER_SQL in s),
+            2 if self.LAYOUT == 2 else 0)
+        self.assertEqual(
+            sum(1 for s in self.statements if COUNT_SQL in s), self.COUNTS_SHARED)
         self.assertEqual(
             sum(1 for s in self.statements if META_SQL in s), 1,
             "search() reads one stamp, unit_norm, and reads it once")
+        self.statements.clear()
+        self._pair(memo=memo)
+        self.assertEqual(self._knn(), 0, "the same pair again scans nothing")
 
     def test_another_pool_size_runs_its_own_knn(self):
         """The pool depends on k. A memo never answers a LIMIT it did not run."""
@@ -266,7 +298,7 @@ class SearchMemoTest(unittest.TestCase):
 
 
 class SharedIndexTest(VaultCase):
-    """kb-recall.shared_index(): same hits, one connection, one KNN."""
+    """kb-recall.shared_index(): same hits, one connection, no scan twice."""
 
     def setUp(self):
         super().setUp()
@@ -317,23 +349,27 @@ class SharedIndexTest(VaultCase):
         self.assertEqual(
             self._shared_hits(PROMPT, "minmax", wiki_k=2, memory_k=8), separate)
 
-    def test_one_connection_and_one_knn_where_it_was_three_and_two(self):
+    def test_one_connection_where_it_was_three_and_no_scan_twice(self):
         before = IndexSpy()
         with before.watch():
             self.assertTrue(self.kb.index_is_gated())
             self._hits(PROMPT, "minmax")
         self.assertEqual((before.opens, before.knn), (3, 2),
                          "baseline moved: the unshared path is no longer 3 and 2")
-        self.assertEqual((before.count(META_SQL), before.count(COUNT_SQL)), (6, 2))
+        self.assertEqual((before.count(META_SQL), before.count(COUNT_SQL)),
+                         (6, self.COUNTS_APART))
 
         spy = IndexSpy()
         with spy.watch():
             with self.kb.shared_index():
                 self.assertTrue(self.kb.index_is_gated())
                 self._hits(PROMPT, "minmax")
-        self.assertEqual((spy.opens, spy.knn), (1, 1))
+        self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED))
+        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT == 2 else 0,
+                         "on layout 2 every KNN stays inside one layer")
         # Two stamps, embed_id and unit_norm, each read once.
-        self.assertEqual((spy.count(META_SQL), spy.count(COUNT_SQL)), (2, 1))
+        self.assertEqual((spy.count(META_SQL), spy.count(COUNT_SQL)),
+                         (2, self.COUNTS_SHARED))
 
     def test_the_shared_connection_is_closed_and_not_reused_afterwards(self):
         spy = IndexSpy()
@@ -365,7 +401,7 @@ class SharedIndexTest(VaultCase):
                 with self.kb.shared_index():
                     self._hits(PROMPT, "cos")
                 self._hits(PROMPT, "cos")
-        self.assertEqual((spy.opens, spy.knn), (1, 1))
+        self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED))
 
     def test_another_thread_reads_on_a_connection_of_its_own(self):
         """A sqlite3 connection belongs to the thread that opened it. A thread
@@ -478,7 +514,7 @@ class SharedIndexTest(VaultCase):
 
 
 class HookSingleScanTest(VaultCase):
-    """kb-retrieve.main(): the whole prompt on one connection and one KNN."""
+    """kb-retrieve.main(): the whole prompt on one connection, no scan twice."""
 
     def setUp(self):
         super().setUp()
@@ -557,14 +593,15 @@ class HookSingleScanTest(VaultCase):
         self.assertIn("KennisBank-geheugen", expected)
         self.assertEqual(ctx, expected)
 
-    def test_hook_opens_one_connection_and_runs_one_knn(self):
+    def test_hook_opens_one_connection_and_scans_nothing_twice(self):
         spy = IndexSpy()
         with self._env(), spy.watch():
             ctx = self._context(self._run_hook())
         self.assertIn("KennisBank-wiki", ctx)
         self.assertIn("KennisBank-geheugen", ctx)
-        self.assertEqual((spy.opens, spy.knn), (1, 1),
+        self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED),
                          "connections opened on kb-index.db, KNN statements run")
+        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT == 2 else 0)
 
     def test_hook_does_not_load_kb_recall_a_second_time(self):
         loads: list = []
@@ -667,6 +704,29 @@ class HookSingleScanTest(VaultCase):
             ctx = self._context(self._run_hook())
         self.assertIn("KennisBank-wiki", expected)
         self.assertEqual(ctx, expected)
+
+
+class _OldLayout:
+    """The same tests on an index of layout 1, as v0.41.0 built it. There the
+    KNN cannot name a layer, so one scan over every layer serves both
+    searches, and the pool still needs the corpus size."""
+
+    LAYOUT = 1
+    KNN_SHARED = 1
+    COUNTS_SHARED = 1
+    COUNTS_APART = 2
+
+
+class SearchMemoOldLayoutTest(_OldLayout, SearchMemoTest):
+    pass
+
+
+class SharedIndexOldLayoutTest(_OldLayout, SharedIndexTest):
+    pass
+
+
+class HookSingleScanOldLayoutTest(_OldLayout, HookSingleScanTest):
+    pass
 
 
 if __name__ == "__main__":

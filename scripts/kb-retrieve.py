@@ -302,12 +302,14 @@ def _provenance_tag(path: str) -> str:
 
 
 def _one_index_read():
-    """One index connection and one KNN scan for the wiki and the memory block.
+    """One index connection for the wiki and the memory block, no scan twice.
 
     Both blocks search the same index with the same query vector. Inside
-    kb_recall.shared_index() they do it on one read-only connection and share
-    the KNN rows, where the gate check and each block used to open their own
-    and each block ran the scan again. What the blocks return is unchanged:
+    kb_recall.shared_index() they do it on one read-only connection, where the
+    gate check and each block used to open their own and each block scanned
+    every stored vector. Now each block scans its own layer, or, on an index
+    from before the per-layer layout, one scan serves both. What the blocks
+    return is the same with or without the shared read:
     they still call index_is_gated, wiki_hits and memory_hits, and those still
     run the same search.
 
@@ -402,7 +404,7 @@ def main() -> None:
     except Exception:
         memory_on = True
 
-    # Both blocks on one index connection and one KNN scan (noord-ster #1).
+    # Both blocks on one index connection, no scan twice (noord-ster #1).
     # Each block keeps its own gate, notice and fail-soft behaviour: the
     # shared read changes where the connection comes from, nothing else.
     with _one_index_read():

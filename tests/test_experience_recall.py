@@ -83,6 +83,20 @@ class ExperienceRecallContractTest(unittest.TestCase):
         self.assertEqual([h["experience_id"] for h in hits], ["good"])
         self.assertTrue(all(h["status"] == "validated" for h in hits))
 
+    def test_validated_experience_is_found_behind_many_nearer_candidates(self):
+        """The projection mixes statuses in one layer, and recall filters on
+        status AFTER the nearest-neighbour search. A candidate pool sized for
+        the hits asked for would be filled by the 120 unreviewed candidates
+        below, all nearer to the query than the one validated experience."""
+        for n in range(120):
+            self._save_fixture(eid=f"draft-{n}", state="unknown", status="candidate",
+                               lesson=f"Unreviewed idea {n}", source_refs=[],
+                               outcome_refs=[])
+            exp.index_experience(self.conn, f"draft-{n}",
+                                 vector=[0.9, 0.1, 0.0005 * n, 0.0])
+        hits = exp.experience_hits(self.conn, query_vector=[0.9, 0.1, 0.0, 0.0], k=3)
+        self.assertEqual([h["experience_id"] for h in hits], ["good"])
+
     def test_diagnostic_mode_can_show_candidate_with_status_label(self):
         hits = exp.experience_hits(
             self.conn, query_vector=[1, 0, 0, 0], query_text="retry everything", k=5,

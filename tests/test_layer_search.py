@@ -1,0 +1,561 @@
+"""One layer, one scan: search() on a per-layer vector table.
+
+On a layout 2 index (see tests/test_vec_layout.py) a search that names exactly
+one layer asks sqlite-vec for that layer's partition only, with a small
+candidate pool, and restricts the lexical arm to the same layer. Everything
+else is unchanged, and these tests say what "unchanged" means:
+
+  - on an index of the OLD layout the new code returns what the old code
+    returned, statement for statement (reference: the frozen v0.41.0 search in
+    tests/_legacy_index.py);
+  - a search over several layers, or over all of them, returns the same on
+    both layouts;
+  - a single-layer search returns exactly the nearest documents of that layer
+    (reference: brute force in Python), and for fusion "cos" exactly what the
+    old code returned;
+  - a small layer can no longer be starved, not by a larger layer and not by
+    the 4096 cap of sqlite-vec;
+  - the lexical arm of a single-layer search cannot be crowded out by another
+    layer's keyword matches.
+
+What DOES change, by design: with fusion "minmax" and "rrf" the scores of a
+single-layer search are now relative to that layer's pool. That is pinned at
+the end, so nobody mistakes it for an accident.
+
+Real sqlite-vec, fake low-dimensional vectors, no embedding model.
+"""
+from __future__ import annotations
+
+import os
+import random
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import _kbindex  # noqa: E402
+from tests import _legacy_index as legacy  # noqa: E402
+
+DIM = 6
+EMBED_ID = "ollama:test"
+WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+         "hotel", "india", "juliet", "kilo", "lima"]
+FUSIONS = ("rrf", "cos", "minmax")
+KNN_SQL = "FROM vec_docs WHERE embedding MATCH"
+LAYER_SQL = "AND layer ="
+COUNT_SQL = "count(*) FROM docs"
+FTS_SQL = "fts_docs MATCH"
+LAYOUT_SQL = "FROM sqlite_master WHERE type='table' AND name='vec_docs'"
+
+
+def _corpus(seed: int = 7, n_wiki: int = 30, n_memory: int = 120) -> list:
+    """Documents of two layers in mixed order, as a real index holds them."""
+    rng = random.Random(seed)
+    docs = []
+    for layer, count in (("wiki", n_wiki), ("memory", n_memory)):
+        for n in range(count):
+            docs.append({
+                "path": f"{layer}/{layer[0]}{n:03d}.md", "layer": layer,
+                "status": "current",
+                "body": " ".join(rng.choice(WORDS) for _ in range(rng.randint(3, 7))),
+                "vector": [rng.gauss(0.0, 1.0) for _ in range(DIM)],
+                "file_hash": f"{layer[0]}{n}", "title": f"{layer} {n}",
+                "created": "2026-06-01",
+            })
+    rng.shuffle(docs)
+    return docs
+
+
+def _queries(seed: int = 11, n: int = 5) -> list:
+    rng = random.Random(seed)
+    return [[rng.gauss(0.0, 1.0) for _ in range(DIM)] for _ in range(n)]
+
+
+def _index(layout: int, docs: list, unit_norm: bool = True):
+    conn = _kbindex.connect(":memory:")
+    upsert = legacy.make_index(conn, layout, DIM, EMBED_ID)
+    if unit_norm:
+        _kbindex.set_unit_norm(conn, True)
+    for doc in docs:
+        upsert(conn, **doc)
+    conn.commit()
+    return conn
+
+
+def _f32(vector) -> list:
+    """The unit vector as the index stores it (float32)."""
+    return list(struct.unpack(f"{len(vector)}f", _kbindex._serialize(_kbindex.unit(vector))))
+
+
+def _brute_force(docs: list, query, layer: str, k: int) -> list:
+    """[(path, cosine)] of the k nearest documents of one layer."""
+    q = _f32(query)
+    scored = [(sum(a * b for a, b in zip(q, _f32(d["vector"]))), d["path"])
+              for d in docs if d["layer"] == layer]
+    scored.sort(reverse=True)
+    return [(path, cos) for cos, path in scored[:k]]
+
+
+class Trace:
+    """The SQL one connection ran, for counting statements by their fixed part."""
+
+    def __init__(self, conn):
+        self.statements: list = []
+        conn.set_trace_callback(self.statements.append)
+
+    def clear(self) -> None:
+        self.statements.clear()
+
+    def count(self, needle: str) -> int:
+        return sum(1 for s in self.statements if needle in s)
+
+    def knn(self) -> list:
+        return [s for s in self.statements if KNN_SQL in s]
+
+
+class IndexCase(unittest.TestCase):
+    """The same documents in an index of each layout."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = _corpus()
+        cls.old = _index(1, cls.docs)
+        cls.new = _index(2, cls.docs)
+        cls.queries = _queries()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.old.close()
+        cls.new.close()
+
+    def setUp(self):
+        for key in ("KB_MEMORY_FTS", "KB_LAYER_POOL"):
+            patcher = patch.dict(os.environ)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            os.environ.pop(key, None)
+
+    def test_the_fixture_is_what_it_says(self):
+        self.assertEqual(_kbindex.vec_layout(self.old), 1)
+        self.assertEqual(_kbindex.vec_layout(self.new), 2)
+        self.assertEqual(
+            self.old.execute("SELECT doc_id, path, layer FROM docs ORDER BY doc_id").fetchall(),
+            self.new.execute("SELECT doc_id, path, layer FROM docs ORDER BY doc_id").fetchall())
+
+
+class OldLayoutTest(IndexCase):
+    """New code on an old index: exactly what the old code did."""
+
+    def _cases(self):
+        for layers in (None, ("wiki",), ("memory",), ("wiki", "memory")):
+            for fusion in FUSIONS:
+                for text in ("", "alpha golf? and/or kilo"):
+                    for min_cos, k in ((0.0, 3), (0.3, 8)):
+                        yield dict(layers=layers, fusion=fusion, query_text=text,
+                                   min_cos=min_cos, k=k)
+
+    def test_every_search_returns_what_the_old_code_returned(self):
+        hits = 0
+        for query in self.queries:
+            for case in self._cases():
+                with self.subTest(**case):
+                    expected = legacy.legacy_search(self.old, query_vector=query, **case)
+                    self.assertEqual(
+                        _kbindex.search(self.old, query_vector=query, **case), expected)
+                    hits += len(expected)
+        self.assertGreater(hits, 400, "vacuous: the reference returned next to nothing")
+
+    def test_the_same_with_a_memo_and_with_the_memory_lexical_arm_on(self):
+        with patch.dict(os.environ, {"KB_MEMORY_FTS": "1"}):
+            for query in self.queries[:2]:
+                memo = _kbindex.SearchMemo(self.old)
+                for case in self._cases():
+                    with self.subTest(**case):
+                        self.assertEqual(
+                            _kbindex.search(self.old, query_vector=query, memo=memo, **case),
+                            legacy.legacy_search(self.old, query_vector=query, **case))
+
+    def test_it_runs_the_old_statements(self):
+        """One KNN without a layer, a pool over the whole corpus, a lexical arm
+        without a join: nothing an old index could choke on."""
+        trace = Trace(self.old)
+        self.addCleanup(self.old.set_trace_callback, None)
+        seen = []
+        real = _kbindex._knn
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append((pool, layer))
+            return real(conn, blob, pool, layer)
+
+        with patch.object(_kbindex, "_knn", knn):
+            _kbindex.search(self.old, query_vector=self.queries[0], k=3,
+                            layers=("wiki",), query_text="alpha golf", fusion="minmax",
+                            pool=5)
+        self.assertEqual(seen, [(150, None)], "legacy pool: the whole corpus, no layer")
+        self.assertEqual(len(trace.knn()), 1)
+        self.assertEqual(trace.count(LAYER_SQL), 0)
+        self.assertEqual(trace.count(COUNT_SQL), 1)
+        self.assertEqual(trace.count("JOIN docs"), 0)
+
+    def test_an_explicit_pool_does_not_change_an_old_index(self):
+        for layers in (("wiki",), ("memory",)):
+            with self.subTest(layers=layers):
+                self.assertEqual(
+                    _kbindex.search(self.old, query_vector=self.queries[1], k=3,
+                                    layers=layers, fusion="cos", pool=4096),
+                    legacy.legacy_search(self.old, query_vector=self.queries[1], k=3,
+                                         layers=layers, fusion="cos"))
+
+
+class SeveralLayersTest(IndexCase):
+    """kb-mcp, kb-presearch and kb-ask ask for both layers (or for none in
+    particular): for them a per-layer index changes nothing."""
+
+    LAYERS = (None, ("wiki", "memory"), ("memory", "wiki"), ("wiki", "wiki", "memory"))
+
+    def test_the_result_is_the_old_result_on_both_layouts(self):
+        hits = 0
+        for query in self.queries:
+            for layers in self.LAYERS:
+                for fusion in FUSIONS:
+                    for text in ("", "alpha golf kilo"):
+                        case = dict(layers=layers, fusion=fusion, query_text=text,
+                                    k=5, min_cos=0.2)
+                        with self.subTest(**case):
+                            expected = legacy.legacy_search(
+                                self.old, query_vector=query, **case)
+                            self.assertEqual(
+                                _kbindex.search(self.new, query_vector=query, **case),
+                                expected)
+                            self.assertEqual(
+                                legacy.legacy_search(self.new, query_vector=query, **case),
+                                expected,
+                                "an un-upgraded reader (old code) on a migrated index")
+                            hits += len(expected)
+        self.assertGreater(hits, 300)
+
+    def test_it_runs_one_knn_over_every_layer_with_the_old_pool(self):
+        trace = Trace(self.new)
+        self.addCleanup(self.new.set_trace_callback, None)
+        seen = []
+        real = _kbindex._knn
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append((pool, layer))
+            return real(conn, blob, pool, layer)
+
+        with patch.object(_kbindex, "_knn", knn):
+            for layers in (None, ("wiki", "memory")):
+                _kbindex.search(self.new, query_vector=self.queries[0], k=3,
+                                layers=layers, query_text="alpha", pool=5)
+        self.assertEqual(seen, [(150, None), (150, None)])
+        self.assertEqual(trace.count(LAYER_SQL), 0)
+        self.assertEqual(trace.count("JOIN docs"), 0)
+
+
+class OneLayerTest(IndexCase):
+    """The single-layer path of a layout 2 index."""
+
+    def test_it_returns_exactly_the_nearest_documents_of_that_layer(self):
+        for layer in ("wiki", "memory"):
+            for query in self.queries:
+                for k in (1, 3, 5, 20, 25):
+                    with self.subTest(layer=layer, k=k):
+                        rows = _kbindex.search(self.new, query_vector=query, k=k,
+                                               layers=(layer,), fusion="cos")
+                        truth = _brute_force(self.docs, query, layer, k)
+                        self.assertEqual([r["path"] for r in rows], [p for p, _ in truth])
+                        self.assertEqual(len(rows), k)
+                        for row, (_, cos) in zip(rows, truth):
+                            self.assertAlmostEqual(row["cos"], cos, places=5)
+                            self.assertEqual(row["layer"], layer)
+                            self.assertEqual(row["score"], row["cos"])
+
+    def test_cos_fusion_returns_what_the_old_code_returned(self):
+        """The memory block of the prompt hook (fusion "cos"): same documents,
+        same order, same score, with and without the relevance floor."""
+        for layer in ("wiki", "memory"):
+            for query in self.queries:
+                for min_cos in (0.0, 0.45):
+                    with self.subTest(layer=layer, min_cos=min_cos):
+                        case = dict(query_vector=query, k=3, layers=(layer,),
+                                    fusion="cos", min_cos=min_cos)
+                        self.assertEqual(_kbindex.search(self.new, **case),
+                                         legacy.legacy_search(self.old, **case))
+
+    def _spy_knn(self):
+        seen = []
+        real = _kbindex._knn
+
+        def knn(conn, blob, pool, layer=None):
+            seen.append((pool, layer))
+            return real(conn, blob, pool, layer)
+
+        return seen, patch.object(_kbindex, "_knn", knn)
+
+    def test_the_knn_names_the_layer_and_asks_for_a_small_pool(self):
+        trace = Trace(self.new)
+        self.addCleanup(self.new.set_trace_callback, None)
+        seen, spy = self._spy_knn()
+        with spy:
+            for k in (3, 5, 8, 2000):
+                _kbindex.search(self.new, query_vector=self.queries[0], k=k,
+                                layers=("memory",), fusion="cos")
+        self.assertEqual(seen, [(20, "memory"), (20, "memory"), (32, "memory"),
+                                (4096, "memory")])
+        self.assertEqual(_kbindex.VEC0_MAX_K, 4096)
+        self.assertEqual(_kbindex.layer_pool(3), 20)
+        self.assertEqual(_kbindex.layer_pool(5), 20,
+                         "kb-eval asks k=5 and the hook k=3: both must search the same pool")
+        self.assertEqual(len(trace.knn()), 4)
+        self.assertEqual(trace.count(LAYER_SQL), 4)
+        self.assertEqual(trace.count(COUNT_SQL), 0, "the corpus size is not needed any more")
+
+    def test_the_pool_can_be_set_per_call_and_from_the_environment(self):
+        seen, spy = self._spy_knn()
+        query = self.queries[0]
+        with spy:
+            _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",), pool=7)
+            with patch.dict(os.environ, {"KB_LAYER_POOL": "11"}):
+                _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",))
+                _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",), pool=7)
+            with patch.dict(os.environ, {"KB_LAYER_POOL": "999999"}):
+                _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",))
+            for junk in ("", "0", "-4", "many"):
+                with patch.dict(os.environ, {"KB_LAYER_POOL": junk}):
+                    _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",))
+            _kbindex.search(self.new, query_vector=query, k=3, layers=("wiki",), pool=99999)
+        self.assertEqual([pool for pool, _ in seen],
+                         [7, 11, 7, 4096, 20, 20, 20, 20, 4096])
+        self.assertEqual({layer for _, layer in seen}, {"wiki"})
+
+    def test_a_layer_given_twice_is_still_one_layer(self):
+        seen, spy = self._spy_knn()
+        with spy:
+            _kbindex.search(self.new, query_vector=self.queries[0], k=3,
+                            layers=["wiki", "wiki"])
+        self.assertEqual(seen, [(20, "wiki")])
+
+    def test_an_unknown_layer_gives_nothing_and_does_not_raise(self):
+        self.assertEqual(
+            _kbindex.search(self.new, query_vector=self.queries[0], layers=("scene",)), [])
+
+    def test_the_pool_counts_candidates_before_the_status_filter(self):
+        """The limit of a small pool, written down: documents of another
+        status take up places in it. kb-index.db holds current documents only
+        (build-kb-index collects nothing else); a caller whose layer mixes
+        statuses asks for a pool that covers the layer, as _experience does."""
+        docs = [dict(d) for d in self.docs]
+        query = self.queries[2]
+        near = [p for p, _ in _brute_force(docs, query, "memory", 25)]
+        for doc in docs:
+            if doc["path"] in near[:24]:
+                doc["status"] = "superseded"
+        conn = _index(2, docs)
+        try:
+            case = dict(query_vector=query, k=3, layers=("memory",), fusion="cos")
+            self.assertEqual(_kbindex.search(conn, **case), [])
+            wide = _kbindex.search(conn, pool=_kbindex.VEC0_MAX_K, **case)
+            self.assertEqual([r["path"] for r in wide][:1], near[24:25])
+            self.assertEqual(len(wide), 3)
+        finally:
+            conn.close()
+
+
+class StarvationTest(unittest.TestCase):
+    """A layer is found whatever the size of the layers next to it."""
+
+    def test_a_small_layer_survives_a_larger_one_beyond_the_4096_cap(self):
+        """The old pool covered the whole corpus so that no layer could be
+        crowded out (TASK-10), until the corpus outgrew what sqlite-vec accepts
+        for k. From 4097 documents on, a layer whose documents all rank beyond
+        the nearest 4096 came back empty. A partition cannot be crowded out."""
+        n_near = _kbindex.VEC0_MAX_K + 40
+        docs = [{"path": f"memory/m{n:05d}.md", "layer": "memory", "status": "current",
+                 "body": "x", "vector": [1.0, 0.001 * (n % 50), 0.0, 0.0, 0.0, 0.0],
+                 "file_hash": "h"} for n in range(n_near)]
+        docs += [{"path": f"wiki/w{n}.md", "layer": "wiki", "status": "current",
+                  "body": "x", "vector": [0.2, 1.0, 0.1 * n, 0.0, 0.0, 0.0],
+                  "file_hash": "h"} for n in range(3)]
+        query = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        case = dict(query_vector=query, k=3, layers=("wiki",), fusion="cos")
+        old = _index(1, docs)
+        new = _index(2, docs)
+        try:
+            self.assertEqual(legacy.legacy_search(old, **case), [],
+                             "premise: the old code starves this layer")
+            self.assertEqual(_kbindex.search(old, **case), [],
+                             "an old index keeps the old behaviour until it is migrated")
+            found = _kbindex.search(new, **case)
+            self.assertEqual([r["path"] for r in found],
+                             [p for p, _ in _brute_force(docs, query, "wiki", 3)])
+            _kbindex.migrate_vec_layout(old)
+            self.assertEqual(_kbindex.search(old, **case), found)
+        finally:
+            old.close()
+            new.close()
+
+
+class LexicalArmTest(unittest.TestCase):
+    """The lexical arm of a single-layer search looks in that layer."""
+
+    def setUp(self):
+        os.environ.pop("KB_MEMORY_FTS", None)
+        docs = []
+        # Memories that match the query words far better than the article does.
+        for n in range(60):
+            docs.append({"path": f"memory/m{n:02d}.md", "layer": "memory",
+                         "status": "current", "file_hash": "h",
+                         "body": "kernreactor splijtstof " * 12,
+                         "vector": [1.0, 0.01 * n, 0.0, 0.0, 0.0, 0.0]})
+        # Thirty articles near the query that do not mention the words ...
+        for n in range(30):
+            docs.append({"path": f"wiki/near{n:02d}.md", "layer": "wiki",
+                         "status": "current", "file_hash": "h",
+                         "body": "an article about something else entirely",
+                         "vector": [1.0, 0.0, 0.01 * (n + 1), 0.0, 0.0, 0.0]})
+        # ... and the one that does, far from the query: only words find it.
+        docs.append({"path": "wiki/lexical.md", "layer": "wiki", "status": "current",
+                     "file_hash": "h", "title": "Lexical",
+                     "body": "a long article that mentions the kernreactor once " + "filler " * 80,
+                     "vector": [-1.0, 0.0, 0.0, 0.3, 0.0, 0.0]})
+        self.docs = docs
+        self.query = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self.text = "Hoe werkt de kernreactor met splijtstof?"
+        self.new = _index(2, docs)
+        self.addCleanup(self.new.close)
+
+    def test_the_premise_only_words_find_the_article(self):
+        nearest = [p for p, _ in _brute_force(self.docs, self.query, "wiki", 20)]
+        self.assertNotIn("wiki/lexical.md", nearest)
+        pool = _kbindex.layer_pool(3)
+        overall = [r[0] for r in self.new.execute(
+            "SELECT d.path FROM fts_docs JOIN docs d ON d.doc_id = fts_docs.rowid "
+            "WHERE fts_docs MATCH ? ORDER BY fts_docs.rank LIMIT ?",
+            (_kbindex.fts_expr(self.text), pool)).fetchall()]
+        self.assertEqual(len(overall), pool)
+        self.assertTrue(all(p.startswith("memory/") for p in overall),
+                        "a lexical arm over every layer holds no article at all")
+
+    def test_a_wiki_search_finds_the_article_by_its_words(self):
+        """Found means: in the candidates, marked as a keyword hit, and past
+        the relevance floor although it has no cosine. Where it RANKS is the
+        fusion's business: "rrf" puts the best keyword hit next to the best
+        vector hit, "minmax" gives it the lexical weight, "cos" the floor of
+        the pool. So the top 3 is asked of "rrf" and the whole pool of all."""
+        top = _kbindex.search(self.new, query_vector=self.query, query_text=self.text,
+                              k=3, layers=("wiki",), min_cos=0.5, fusion="rrf")
+        self.assertIn("wiki/lexical.md", [r["path"] for r in top])
+        for fusion in FUSIONS:
+            with self.subTest(fusion=fusion):
+                rows = _kbindex.search(self.new, query_vector=self.query,
+                                       query_text=self.text, k=25, pool=20,
+                                       layers=("wiki",), min_cos=0.5, fusion=fusion)
+                hit = [r for r in rows if r["path"] == "wiki/lexical.md"]
+                self.assertEqual(len(hit), 1, "the article was not found")
+                self.assertTrue(hit[0]["fts"])
+                self.assertIsNone(hit[0]["cos"])
+                self.assertEqual(len(rows), 21, "20 by vector and 1 by its words")
+                self.assertTrue(all(r["layer"] == "wiki" for r in rows))
+
+    def test_the_lexical_statement_joins_docs_on_the_layer(self):
+        trace = Trace(self.new)
+        _kbindex.search(self.new, query_vector=self.query, query_text=self.text,
+                        k=3, layers=("wiki",))
+        lexical = [s for s in trace.statements if FTS_SQL in s]
+        self.assertEqual(len(lexical), 1)
+        self.assertIn("JOIN docs", lexical[0])
+        self.assertIn("docs.layer =", lexical[0])
+
+    def test_a_memory_search_still_has_no_lexical_arm(self):
+        trace = Trace(self.new)
+        rows = _kbindex.search(self.new, query_vector=self.query, query_text=self.text,
+                               k=3, layers=("memory",), fusion="cos")
+        self.assertEqual(trace.count(FTS_SQL), 0)
+        self.assertTrue(rows and not any(r["fts"] for r in rows))
+
+    def test_kb_memory_fts_turns_it_on_for_the_memory_layer_only(self):
+        trace = Trace(self.new)
+        with patch.dict(os.environ, {"KB_MEMORY_FTS": "1"}):
+            rows = _kbindex.search(self.new, query_vector=self.query,
+                                   query_text=self.text, k=3, layers=("memory",))
+        lexical = [s for s in trace.statements if FTS_SQL in s]
+        self.assertEqual(len(lexical), 1)
+        self.assertIn("docs.layer =", lexical[0])
+        self.assertTrue(all(r["layer"] == "memory" and r["fts"] for r in rows))
+
+    def test_a_query_that_fts_cannot_parse_still_returns_the_vector_hits(self):
+        with patch.object(_kbindex, "fts_expr", lambda text: 'broken "'):
+            rows = _kbindex.search(self.new, query_vector=self.query,
+                                   query_text="x", k=3, layers=("wiki",))
+        self.assertEqual(len(rows), 3)
+        self.assertFalse(any(r["fts"] for r in rows))
+
+
+class MemoTest(IndexCase):
+    """SearchMemo on a per-layer index: one KNN per layer, not per search."""
+
+    def test_two_layers_take_two_small_scans_and_a_repeat_takes_none(self):
+        trace = Trace(self.new)
+        self.addCleanup(self.new.set_trace_callback, None)
+        query = self.queries[0]
+        plain = [_kbindex.search(self.new, query_vector=query, k=3, layers=(layer,),
+                                 query_text="alpha golf", min_cos=0.2, fusion=fusion)
+                 for layer, fusion in (("wiki", "minmax"), ("memory", "cos"))]
+        trace.clear()
+        memo = _kbindex.SearchMemo(self.new)
+        shared = [_kbindex.search(self.new, query_vector=query, k=3, layers=(layer,),
+                                  query_text="alpha golf", min_cos=0.2, fusion=fusion,
+                                  memo=memo)
+                  for layer, fusion in (("wiki", "minmax"), ("memory", "cos"))]
+        self.assertEqual(shared, plain)
+        self.assertEqual(len(trace.knn()), 2)
+        self.assertEqual(trace.count(LAYER_SQL), 2)
+        self.assertEqual(trace.count(LAYOUT_SQL), 1, "the layout is read once per memo")
+        self.assertEqual(trace.count(COUNT_SQL), 0)
+        trace.clear()
+        again = _kbindex.search(self.new, query_vector=query, k=5, layers=("memory",),
+                                fusion="cos", memo=memo)
+        self.assertEqual(len(trace.knn()), 0, "k=5 and k=3 share the pool of 20")
+        self.assertEqual([r["path"] for r in again[:3]], [r["path"] for r in plain[1]])
+
+    def test_a_memo_never_answers_one_layer_with_the_rows_of_another(self):
+        query = self.queries[3]
+        memo = _kbindex.SearchMemo(self.new)
+        for layers in (("wiki",), ("memory",), None, ("wiki", "memory")):
+            with self.subTest(layers=layers):
+                self.assertEqual(
+                    _kbindex.search(self.new, query_vector=query, k=4, layers=layers,
+                                    fusion="cos", memo=memo),
+                    _kbindex.search(self.new, query_vector=query, k=4, layers=layers,
+                                    fusion="cos"))
+
+
+class ScoresChangeOnPurposeTest(IndexCase):
+    """Not a regression, a decision: "minmax" and "rrf" score a single-layer
+    search inside that layer's pool. Before, the scale was set by every layer
+    at once: the best wiki hit scored below 1.0 whenever a memory was nearer,
+    and its rank counted the memories in front of it."""
+
+    def test_the_best_hit_of_a_layer_now_tops_its_own_scale(self):
+        changed = 0
+        for query in self.queries:
+            case = dict(query_vector=query, k=3, layers=("wiki",))
+            for fusion, top in (("minmax", 1.0), ("rrf", 1.0 / 60)):
+                rows = _kbindex.search(self.new, fusion=fusion, **case)
+                before = legacy.legacy_search(self.old, fusion=fusion, **case)
+                self.assertAlmostEqual(rows[0]["score"], top, places=9)
+                # Without a lexical arm the ORDER is still the cosine order.
+                self.assertEqual([r["path"] for r in rows], [r["path"] for r in before])
+                self.assertEqual([r["cos"] for r in rows], [r["cos"] for r in before])
+                changed += [r["score"] for r in rows] != [r["score"] for r in before]
+        self.assertGreater(changed, 0, "the fixture never showed the difference")
+
+
+if __name__ == "__main__":
+    unittest.main()
