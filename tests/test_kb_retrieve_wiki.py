@@ -103,7 +103,9 @@ class WikiBlockTest(unittest.TestCase):
                 self.m.main()
 
         self.emb.embed.assert_called_once_with(prompt, timeout=2.0, kind="query")
-        self.emb.warm_async.assert_called_once_with()
+        # Not the 60 s default: a model that was killed still reads as loaded,
+        # so this miss is the only sign that somebody has to load it.
+        self.emb.warm_async.assert_called_once_with(min_interval=self.m._REWARM_INTERVAL)
 
     def test_cosine_relevant_injects_hybrid(self):
         self.m.kb_recall.index_is_gated = Mock(return_value=True)

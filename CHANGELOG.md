@@ -254,12 +254,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The prompt hook no longer aborts the load of a cold embedding model.**
+- **The prompt hook leaves the load of a cold embedding model to the warm-up.**
   Ollama ties a model load to the client that asked for it and drops the load when that client hangs up. The hook asked
-  a cold model with its 2 s budget, hung up, and so undid the load; one three-day server log held 555 aborted loads.
+  a cold model with its 2 s budget, hung up, and so undid the load.
   A model known to be cold is now loaded by the detached warm-up, and the hook only watches, within the same budget,
   whether it became ready. A loaded model, another provider and a remote endpoint take the same path as before, plus
   one local `/api/ps` lookup for a local Ollama.
+  After a miss the hook starts a new warm-up when none is running and the last one is over 5 seconds old; that was 60.
+  Not covered: Ollama keeps listing a model whose process was killed, so the first prompt after that still misses.
   Tests: `ColdModelTest` in `tests/test_kb_retrieve_cold_notice.py`.
 - **A small layer came back empty once the index held more than 4096 documents** (index layout 2 and 3).
   The candidate pool of a search covered the whole corpus so that no layer could be crowded out (TASK-10), until the

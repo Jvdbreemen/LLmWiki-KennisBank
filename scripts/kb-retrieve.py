@@ -359,6 +359,11 @@ def _memory_block(qvec, prompt, cfg, hits_fn=None):
 #: How often a cold model is looked up while the detached warm-up loads it.
 _COLD_POLL = 0.1
 
+#: Seconds between two warm-ups started by this hook. Shorter than the default
+#: of warm_async: a model evicted right after a warm-up must be loaded again.
+#: A warm-up that is still running is never doubled.
+_REWARM_INTERVAL = 5.0
+
 
 def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
     """The query vector, or None when it is not there within `timeout` seconds.
@@ -372,7 +377,10 @@ def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
 
     Every other answer keeps the direct request: loaded, cannot tell (another
     provider, a remote endpoint), an embedding module from before
-    is_resident, or no warm-up running (it is rate-limited).
+    is_resident, or no warm-up running.
+
+    Not covered: Ollama keeps listing a model whose process was killed. That
+    prompt still asks directly and misses; main() then starts the warm-up.
     """
     import time
     clock = clock or time.monotonic
@@ -380,12 +388,16 @@ def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
     end, left = clock() + timeout, timeout
     try:
         if emb.is_resident(timeout=0.1) is False:
-            emb.warm_async()
+            if not _warm_already_running(emb):
+                emb.warm_async(min_interval=_REWARM_INTERVAL)
             if _warm_already_running(emb):
                 while clock() + _COLD_POLL < end:
                     sleep(_COLD_POLL)
+                    alive = _warm_already_running(emb)
                     if emb.is_resident(timeout=0.1):
                         break
+                    if not alive:
+                        return None
                 else:
                     return None
                 left = max(end - clock(), _COLD_POLL)
@@ -428,7 +440,8 @@ def main() -> None:
         # daarna alsnog de detached warm zodat de volgende prompt hot is.
         already = _warm_already_running(emb)
         try:
-            emb.warm_async()
+            if not already:
+                emb.warm_async(min_interval=_REWARM_INTERVAL)
         except Exception:
             pass
         try:

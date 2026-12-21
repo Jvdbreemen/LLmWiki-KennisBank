@@ -119,18 +119,21 @@ class ColdModelTest(unittest.TestCase):
 
         class Emb:
             resident = [True]
-            warming = True
+            warming = True   # does a started warm-up stay alive
+            started = False
 
             def is_resident(self, timeout=0.5):
                 test.log.append("resident?")
                 seq = self.resident
                 return seq.pop(0) if len(seq) > 1 else seq[0]
 
-            def warm_async(self):
+            def warm_async(self, min_interval=60.0):
                 test.log.append("warm")
+                self.started = True
+                test.interval = min_interval
 
             def warm_in_progress(self, max_age=60.0):
-                return self.warming
+                return self.started and self.warming
 
             def embed_query(self, prompt, timeout):
                 test.log.append(("embed", round(timeout, 3)))
@@ -173,6 +176,22 @@ class ColdModelTest(unittest.TestCase):
         self.emb.warming = False
         self.assertEqual(self.run_embed(), [1.0])
         self.assertEqual(self.log[-1], ("embed", 2.0))
+
+    def test_a_model_lost_right_after_a_warm_up_is_loaded_again(self):
+        """The default 60 s limit would leave a model that was just evicted
+        without anyone loading it."""
+        self.emb.resident = [False]
+        self.run_embed()
+        self.assertEqual(self.interval, self.mod._REWARM_INTERVAL)
+        self.assertLess(self.interval, 60)
+
+    def test_a_warm_up_that_gave_up_is_not_waited_for(self):
+        """A model that is not installed: the child fails at once."""
+        self.emb.resident = [False]
+        alive = [False, True, True, False]
+        self.emb.warm_in_progress = lambda max_age=60.0: alive.pop(0) if len(alive) > 1 else alive[0]
+        self.assertIsNone(self.run_embed())
+        self.assertLess(self.now, 0.5)
 
     def test_an_embedding_module_without_the_check_keeps_the_old_path(self):
         class Old:
