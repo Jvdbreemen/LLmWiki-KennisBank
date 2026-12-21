@@ -49,7 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`_kbindex.misfiled_vectors`, one scan of ids and layers, 145 ms on 12,829 vectors, no vector read) and files them
   under the layer of their document (`_kbindex.repair_vec_layers`, one transaction, byte for byte). Until that run the
   prompt hook does not see those documents: do not run v0.41.0 tooling against a migrated vault.
-  Tests: `tests/test_vec_layout.py` (39), with a layout 1 fixture built from the frozen v0.41.0 statements in
+  **The write-ahead log after the migration.** The migration writes the whole vector table through the log. SQLite
+  empties a log when the last connection closes, but the builder is not the last one while a prompt hook or the MCP
+  server holds the file, and a read-only reader cannot remove a log: every later open then reads it through first
+  (measured in review on a 24 MB index: 78 ms per cold open against 2.6 ms; not measured on a real vault). The
+  migration now empties the log itself right after its commit (`_kbindex.empty_log`, `wal_checkpoint(TRUNCATE)`, three
+  tries while a reader is in the middle of a read), reports when that did not work, and every index run empties a log
+  of more than 8 MiB that an earlier writer left behind.
+  Tests: `tests/test_vec_layout.py` (44), with a layout 1 fixture built from the frozen v0.41.0 statements in
   `tests/_legacy_index.py`.
 
 - **A search for one layer reads that layer only (index layout 2).**

@@ -143,6 +143,24 @@ def _repair_layers(conn) -> None:
               f"een zoekopdracht op een laag zag ze niet", file=sys.stderr)
 
 
+def _empty_leftover_log(conn) -> None:
+    """Empty a write-ahead log that an earlier writer left behind.
+
+    A migration that could not empty its log (a reader was reading from it),
+    or a writer that was killed after its commit, leaves a log the size of
+    what it wrote. Every open of the index reads that through first, so every
+    prompt pays for it, and closing this run does not help when a reader still
+    holds the file. Only a large log is touched: an ordinary run gets no
+    checkpoint of its own.
+    """
+    try:
+        log = Path(str(_kbindex.index_path()) + "-wal")
+        if log.exists() and log.stat().st_size > _kbindex.LOG_LEFTOVER_BYTES:
+            _kbindex.empty_log(conn)
+    except Exception:
+        pass  # the next run tries again
+
+
 def _migrate_layout(conn) -> None:
     """Bring an index that is kept to the current vector-table layout.
 
@@ -167,6 +185,7 @@ def _migrate_layout(conn) -> None:
         return
     if layout >= 2:
         _repair_layers(conn)
+        _empty_leftover_log(conn)
         return
     try:
         if layout != 1:
@@ -188,6 +207,11 @@ def _migrate_layout(conn) -> None:
               f"{_kbindex.SCHEMA_VERSION}: {done['vectors']} vectoren ({per_layer}), "
               f"{done['orphans']} zonder document weggelaten, "
               f"{done['seconds']:.1f}s")
+        if not done.get("log_emptied", True):
+            print("kb-index: het logbestand (kb-index.db-wal) kon niet worden "
+                  "geleegd omdat een lezer er nog uit las; tot de volgende "
+                  "indexrun kost elke zoekopdracht daardoor extra tijd",
+                  file=sys.stderr)
 
 
 def main(rebuild: bool = False) -> None:

@@ -395,6 +395,17 @@ MIGRATE_CACHE_KIB = 65536
 #: How many written vectors are read back and compared with the copy.
 MIGRATE_SAMPLE = 32
 
+#: Emptying the log after the migration: how often it is tried while a reader
+#: still reads from the log, and the pause in between, in seconds. Each try
+#: also waits the connection's own busy timeout.
+MIGRATE_CHECKPOINT_TRIES = 3
+MIGRATE_CHECKPOINT_PAUSE = 0.5
+
+#: A log larger than this at the start of an index run was left behind by a
+#: writer that could not empty it; the run empties it (build-kb-index.py). An
+#: ordinary incremental run writes far less than this.
+LOG_LEFTOVER_BYTES = 8 * 1024 * 1024
+
 
 def _evenly(ids: list, n: int) -> list:
     """About n ids spread over the whole list, first and last included."""
@@ -402,6 +413,31 @@ def _evenly(ids: list, n: int) -> list:
         return list(ids)
     step = max(1, len(ids) // n)
     return sorted(set(ids[::step]) | {ids[-1]})
+
+
+def empty_log(conn: sqlite3.Connection, tries: int = 1, pause: float = 0.0) -> bool:
+    """Write the write-ahead log back into the index file and cut it to zero
+    bytes. True when the log is empty afterwards (or the file has none).
+
+    A log is normally emptied when the last connection closes. A writer that
+    is not the last one, because a prompt hook or the MCP server holds the
+    file, leaves it behind, and a read-only reader cannot remove it: every
+    open of the index then reads the whole log through first. After a write
+    the size of the index that is paid on every prompt.
+
+    It cannot be done past a reader that is in the middle of a read from the
+    log; that is tried ``tries`` times and then left for the next writer.
+    """
+    for attempt in range(max(int(tries), 1)):
+        if attempt:
+            time.sleep(pause)
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error:
+            continue
+        if row and not row[0]:
+            return True
+    return False
 
 
 def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None":
@@ -412,10 +448,12 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
     optional factory ``progress(total)`` giving a context manager with
     ``step()``, called once per vector written (see _progress.Progress).
 
-    Returns {"vectors", "orphans", "layers", "seconds"}: vectors written,
-    vectors left out because no doc refers to them, the count per layer and
-    how long it took. Raises, with the old table untouched, when the counts do
-    not add up or a vector reads back differently.
+    Returns {"vectors", "orphans", "layers", "seconds", "log_emptied"}:
+    vectors written, vectors left out because no doc refers to them, the count
+    per layer, how long it took, and whether the write-ahead log could be
+    emptied afterwards (see empty_log; False is not a failure of the
+    migration). Raises, with the old table untouched, when the counts do not
+    add up or a vector reads back differently.
     """
     if vec_layout(conn) != 1:
         return None
@@ -506,9 +544,12 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
         raise
     finally:
         conn.execute(f"PRAGMA cache_size={int(cache_before)}")
+    # The whole vector table went through the log. Empty it now: this
+    # connection may not be the last one to close.
+    emptied = empty_log(conn, MIGRATE_CHECKPOINT_TRIES, MIGRATE_CHECKPOINT_PAUSE)
     return {"vectors": written, "orphans": total - written,
             "layers": {str(k): v for k, v in per_layer.items()},
-            "seconds": time.monotonic() - started}
+            "seconds": time.monotonic() - started, "log_emptied": emptied}
 
 
 def misfiled_vectors(conn: sqlite3.Connection) -> list:

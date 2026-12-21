@@ -422,6 +422,77 @@ class MigrationTest(unittest.TestCase):
             reader.close()
 
 
+class MigrationLogTest(unittest.TestCase):
+    """The write-ahead log after a migration.
+
+    The migration rewrites the whole vector table, so the log grows to the
+    size of the index. SQLite empties it when the last connection closes, but
+    the builder is not always the last: a prompt hook or the MCP server may
+    hold the file. Then the log stays, read-only readers cannot remove it, and
+    every later open has to read it through first (measured by a reviewer on a
+    24 MB index: 78 ms per cold open against 2.6 ms). So the migration empties
+    the log itself, right after its commit."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="kb-layout-log-"))
+        self.db = self.tmp / "kb-index.db"
+        self.wal = Path(str(self.db) + "-wal")
+        self.conn = _kbindex.connect(self.db)
+        legacy.ensure_legacy_schema(self.conn, DIM, EMBED_ID)
+        _kbindex.set_unit_norm(self.conn, True)
+        _fill(self.conn, legacy.legacy_upsert, _docs(n_wiki=20, n_memory=60))
+        self.reader = sqlite3.connect(f"file:{self.db.as_posix()}?mode=ro", uri=True)
+        self.reader.enable_load_extension(True)
+        self.reader.load_extension(_kbindex.vec0_extension())
+        self.reader.enable_load_extension(False)
+
+    def tearDown(self):
+        self.reader.close()
+        self.conn.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _log_size(self) -> int:
+        return self.wal.stat().st_size if self.wal.exists() else 0
+
+    def test_the_log_is_empty_after_the_migration_while_a_reader_is_connected(self):
+        self.assertEqual(self.reader.execute("SELECT count(*) FROM docs").fetchone()[0], 80)
+        self.assertGreater(self._log_size(), 0, "premise: the fixture has a log")
+        report = _kbindex.migrate_vec_layout(self.conn)
+        self.assertEqual(self._log_size(), 0)
+        self.assertIs(report["log_emptied"], True)
+        # The reader goes on, on the new table.
+        self.assertEqual(_kbindex.vec_layout(self.reader), 2)
+        self.assertEqual(self.reader.execute("SELECT count(*) FROM vec_docs").fetchone()[0], 80)
+
+    def test_a_reader_in_the_middle_of_a_read_does_not_stop_the_migration(self):
+        """The log cannot be emptied past a reader that still reads from it.
+        That is tried a few times and then reported, not raised: the migration
+        itself is committed and correct."""
+        self.conn.execute("PRAGMA busy_timeout=20")
+        self.reader.execute("BEGIN")
+        self.assertEqual(self.reader.execute("SELECT count(*) FROM docs").fetchone()[0], 80)
+        with patch.object(_kbindex, "MIGRATE_CHECKPOINT_PAUSE", 0.01):
+            report = _kbindex.migrate_vec_layout(self.conn)
+        self.assertIs(report["log_emptied"], False)
+        self.assertEqual(report["vectors"], 80)
+        self.assertEqual(_kbindex.vec_layout(self.conn), 2)
+        self.assertEqual(_kbindex.vec_layout(self.reader), 1, "the reader keeps its snapshot")
+        self.reader.rollback()
+        self.assertEqual(_kbindex.vec_layout(self.reader), 2)
+        self.assertGreater(self._log_size(), 0)
+        self.assertIs(_kbindex.empty_log(self.conn), True)
+        self.assertEqual(self._log_size(), 0)
+
+    def test_an_index_in_memory_has_no_log_and_says_done(self):
+        conn = _kbindex.connect(":memory:")
+        try:
+            legacy.ensure_legacy_schema(conn, DIM, EMBED_ID)
+            _fill(conn, legacy.legacy_upsert)
+            self.assertIs(_kbindex.migrate_vec_layout(conn)["log_emptied"], True)
+        finally:
+            conn.close()
+
+
 class MisfiledVectorTest(unittest.TestCase):
     """A layout 2 index that older code wrote into.
 
@@ -739,6 +810,34 @@ class BuilderMigrationTest(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertIn("database is locked", err)
         self.assertIn("0 (re)indexed", out, "the run must go on after a failed migration")
+
+    def test_a_large_log_left_behind_is_emptied_by_the_next_build(self):
+        """A migration whose log could not be emptied, or a writer that was
+        killed after its commit, leaves the log to the next index run. That
+        run is not the last connection either when a reader holds the file."""
+        import _kbindex as kbi
+        self._build(rebuild=True)
+        wal = Path(str(kbi.index_path()) + "-wal")
+        reader = sqlite3.connect(f"file:{kbi.index_path().as_posix()}?mode=ro", uri=True)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.execute("SELECT count(*) FROM docs").fetchone()[0], 7)
+        writer = kbi.connect()
+        kbi.meta_set(writer, "filler", "x" * 20000)
+        writer.close()
+        self.assertGreater(wal.stat().st_size, 4096, "premise: a log was left behind")
+        with patch.object(kbi, "LOG_LEFTOVER_BYTES", 4096):
+            out, _err = self._build()
+        self.assertIn("0 (re)indexed", out)
+        self.assertEqual(wal.stat().st_size if wal.exists() else 0, 0)
+        self.assertEqual(reader.execute("SELECT count(*) FROM docs").fetchone()[0], 7)
+
+    def test_a_small_log_is_left_alone(self):
+        import _kbindex as kbi
+        self._build(rebuild=True)
+        with patch.object(kbi, "empty_log",
+                          side_effect=AssertionError("no checkpoint on an ordinary run")):
+            out, _err = self._build()
+        self.assertIn("0 (re)indexed", out)
 
     def test_a_failed_repair_is_reported_and_the_run_goes_on(self):
         self._build(rebuild=True)
