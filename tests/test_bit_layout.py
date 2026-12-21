@@ -631,20 +631,131 @@ class _MigrationCase(BitsCase):
         self.assertEqual(self.conn.execute("PRAGMA cache_size").fetchone()[0], before)
         self.assertNotEqual(before, -_kbindex.MIGRATE_CACHE_KIB)
 
+    def test_the_vectors_are_written_with_the_large_page_cache(self):
+        """The large cache is the difference between seconds and minutes on a
+        real index (MIGRATE_CACHE_KIB), and the index worker stops a job after
+        300 s. Putting the old size back proves nothing when it was never
+        raised: this reads the size while the vectors are being written."""
+        conn = self.conn
+        seen = []
+
+        class Watch:
+            def __init__(self, total):
+                self.total = total
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def step(self, n=1):
+                seen.append(conn.execute("PRAGMA cache_size").fetchone()[0])
+
+        _kbindex.migrate_vec_layout(conn, progress=Watch)
+        self.assertEqual(len(seen), 13, "one step per vector written")
+        self.assertEqual(set(seen), {-_kbindex.MIGRATE_CACHE_KIB})
+
     def test_another_writer_makes_it_fail_before_anything_is_touched(self):
+        """The write lock is asked first. Without it the copy out of the old
+        table would run for as long as it takes and only the DROP would find
+        the other writer."""
         self.conn.execute("PRAGMA busy_timeout=50")
         writer = _kbindex.connect(self.db)
+        ran: list = []
         try:
             writer.execute("BEGIN IMMEDIATE")
+            self.conn.set_trace_callback(ran.append)
             with self.assertRaises(sqlite3.OperationalError):
                 _kbindex.migrate_vec_layout(self.conn)
+            self.conn.set_trace_callback(None)
             writer.rollback()
         finally:
             writer.close()
+        self.assertTrue(any("BEGIN IMMEDIATE" in s for s in ran), "premise: it asked")
+        self.assertEqual(
+            [s for s in ran if "kb_vec_migrate" in s or "DROP" in s or "INSERT" in s], [],
+            "nothing was copied or dropped before the lock was refused")
         self.assertFalse(self.conn.in_transaction)
         self.assertEqual(_kbindex.vec_layout(self.conn), self.SOURCE)
         self.assertEqual(_snapshot(self.conn), self.before)
         self.assertIsNotNone(_kbindex.migrate_vec_layout(self.conn))
+
+    def test_a_vector_that_does_not_arrive_stops_the_migration(self):
+        """Only a sample of the written vectors is read back (MIGRATE_SAMPLE);
+        the count is what speaks for all the others. Here one insert outside
+        the sample silently does nothing."""
+        ids = {layer: sorted(d[0] for d in self.before["docs"] if d[2] == layer)
+               for layer in ("memory", "wiki")}
+        order = ids["memory"] + ids["wiki"]     # the order they are written in
+        with patch.object(_kbindex, "MIGRATE_SAMPLE", 2):
+            sample = set(_kbindex._evenly(order, 2))
+            victim = next(d for d in order if d not in sample)
+            real = _kbindex._insert_vector
+            skipped = []
+
+            def lossy(conn, layout, doc_id, layer, blob):
+                if doc_id == victim:
+                    skipped.append(doc_id)
+                    return
+                real(conn, layout, doc_id, layer, blob)
+
+            with patch.object(_kbindex, "_insert_vector", lossy):
+                with self.assertRaises(_kbindex.IndexUnavailable) as raised:
+                    _kbindex.migrate_vec_layout(self.conn)
+        self.assertEqual(skipped, [victim], "premise: one vector was not written")
+        self.assertEqual(raised.exception.code, "migration_failed")
+        self.assertIn("12 vectors written where 13 were expected", raised.exception.message)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(_kbindex.vec_layout(self.conn), self.SOURCE)
+        self.assertEqual(_snapshot(self.conn), self.before)
+
+    def test_the_copy_of_the_vectors_does_not_outlive_the_migration(self):
+        """The vectors pass through a temporary table (the size of the whole
+        vector table on a real index). It is gone when the migration returns,
+        not when the builder's connection closes; and after a failure too."""
+        def copies() -> int:
+            return self.conn.execute(
+                "SELECT count(*) FROM sqlite_temp_master "
+                "WHERE name = 'kb_vec_migrate'").fetchone()[0]
+
+        class Stop:
+            def __init__(self, total):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def step(self, n=1):
+                raise RuntimeError("stopped at the first vector")
+
+        with self.assertRaises(RuntimeError):
+            _kbindex.migrate_vec_layout(self.conn, progress=Stop)
+        self.assertEqual(copies(), 0, "after a failure")
+        self.assertIsNotNone(_kbindex.migrate_vec_layout(self.conn))
+        self.assertEqual(copies(), 0, "after the migration")
+
+    def test_a_document_without_a_layer_keeps_its_vector(self):
+        """docs.layer has no NOT NULL. Such a document is in no layer a search
+        can name, but a search over every layer finds it, before and after."""
+        doc_id = self.old_upsert(self.conn, path="loose.md", layer=None,
+                                 status="current", body="no layer",
+                                 vector=_vector(60), file_hash="loose")
+        before = _snapshot(self.conn)
+        report = _kbindex.migrate_vec_layout(self.conn)
+        self.assertEqual(report["vectors"], 14)
+        self.assertEqual(report["orphans"], 0)
+        self.assertEqual(report["layers"], {"memory": 9, "wiki": 4, "None": 1})
+        self.assertEqual(_snapshot(self.conn), before)
+        self.assertEqual(_kbindex.misfiled_vectors(self.conn), [])
+        self.assertBitsFollowTheFloats(self.conn, expected_rows=14)
+        hits = _kbindex.search(self.conn, query_vector=_vector(60), k=1, fusion="cos",
+                               statuses=None)
+        self.assertEqual([h["doc_id"] for h in hits], [doc_id])
+        self.assertIsNone(_kbindex.migrate_vec_layout(self.conn))
 
     def test_a_vector_without_a_doc_is_not_carried_over(self):
         self._insert_orphan(9001)
