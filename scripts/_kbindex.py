@@ -882,12 +882,15 @@ def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
          KNN's own ``distance``, so a document has the same distance to the
          last bit whichever way it was found.
 
-    The nearest ``pool`` of them are returned. Among equal distances the
-    order of statement 1 is kept. For copies of one vector, the tie that
-    occurs in practice, that is the order in which the float scan returns
-    them (equal bits, so both scans leave them in stored order). Two
-    DIFFERENT vectors at exactly the same float32 distance come in the order
-    of their bits instead, which need not be the float scan's.
+    The nearest ``pool`` of them are returned.
+
+    Unless two of them are at exactly the same distance, or the last of them
+    and the first one left out are (copies of one vector, or the rare pair of
+    different vectors whose float32 distances coincide). The order among
+    those is sqlite-vec's own and cannot be derived from the distances, so
+    the pool is then read by _knn after all: one float scan of the layer, for
+    that query only, and the order is the float scan's because it is the
+    float scan.
 
     THE LIMIT. A document can only be returned when it is in the shortlist. A
     document that is near the query but whose bits differ from the query's in
@@ -905,11 +908,13 @@ def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
         return []
     # The ids are integers out of the index itself, so they are written into
     # the statement: 200 bound parameters would buy nothing.
-    place = {doc_id: n for n, doc_id in enumerate(ids)}
     rows = conn.execute(
         "SELECT doc_id, vec_distance_L2(embedding, ?) FROM vec_docs "
         f"WHERE doc_id IN ({','.join(str(int(i)) for i in ids)})", (blob,)).fetchall()
-    rows.sort(key=lambda row: (row[1], place[row[0]]))
+    rows.sort(key=lambda row: row[1])
+    head = rows[:pool + 1]
+    if any(a[1] == b[1] for a, b in zip(head, head[1:])):
+        return _knn(conn, blob, pool, layer)
     return rows[:pool]
 
 
@@ -1027,7 +1032,8 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         the float scan whenever the pool's true candidates are among those
         200. A pool larger than the shortlist is never cut down to it: the
         search then scans the floats of the layer, as on layout 2, and so it
-        does with ``KB_LAYER_SHORTLIST=0``.
+        does with ``KB_LAYER_SHORTLIST=0`` and for a pool that holds two
+        documents at exactly the same distance.
       - the lexical arm is restricted to the same layer. Its LIMIT is the
         pool, and a pool this small, taken over every layer, could hold no
         document of the requested layer at all.

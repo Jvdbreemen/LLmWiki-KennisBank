@@ -16,8 +16,11 @@ tests/test_bit_layout.py):
 
   - layout 3, a bit vector next to every float vector: 2 KNN over the bits,
     each inside one layer's partition, each followed by one statement that
-    reads the exact distance of the shortlisted documents; no scan of the
-    float vectors at all;
+    reads the exact distance of the shortlisted documents. No float vector is
+    scanned, unless a pool holds two documents at exactly the same distance:
+    that layer is then scanned after all. The vault fixture has such a pair in
+    its memory layer (two documents with the query's own vector), so its count
+    is 1 float scan; the same vault without the pair scans none;
   - layout 2, vectors stored per layer: 2 KNN over the floats, each inside
     one layer's partition and for a pool of 20;
   - layout 1, an index from before that: 1 KNN over every layer, shared by
@@ -158,6 +161,8 @@ class VaultCase(unittest.TestCase):
     COUNTS_APART = 0
     #: (float KNN, bit KNN, exact distances read) of that same pair.
     SCANS_SHARED = (2, 0, 0)
+    KNN_APART = 2       # the same pair on connections of their own
+    IN_A_LAYER = 2      # statements of the pair that name one layer
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kb-shared-"))
@@ -230,6 +235,7 @@ class SearchMemoTest(unittest.TestCase):
     KNN_SHARED = 2
     COUNTS_SHARED = 0
     SCANS_SHARED = (2, 0, 0)
+    IN_A_LAYER = 2
 
     def setUp(self):
         env = patch.dict(os.environ)
@@ -295,8 +301,7 @@ class SearchMemoTest(unittest.TestCase):
         self.assertEqual(self._knn(), self.KNN_SHARED)
         self.assertEqual(self._scans(), self.SCANS_SHARED)
         self.assertEqual(
-            sum(1 for s in self.statements if LAYER_SQL in s),
-            2 if self.LAYOUT >= 2 else 0)
+            sum(1 for s in self.statements if LAYER_SQL in s), self.IN_A_LAYER)
         self.assertEqual(
             sum(1 for s in self.statements if COUNT_SQL in s), self.COUNTS_SHARED)
         self.assertEqual(
@@ -389,7 +394,7 @@ class SharedIndexTest(VaultCase):
         with before.watch():
             self.assertTrue(self.kb.index_is_gated())
             self._hits(PROMPT, "minmax")
-        self.assertEqual((before.opens, before.knn), (3, 2),
+        self.assertEqual((before.opens, before.knn), (3, self.KNN_APART),
                          "baseline moved: the unshared path is no longer 3 and 2")
         self.assertEqual((before.count(META_SQL), before.count(COUNT_SQL)),
                          (6, self.COUNTS_APART))
@@ -401,7 +406,7 @@ class SharedIndexTest(VaultCase):
                 self._hits(PROMPT, "minmax")
         self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED))
         self.assertEqual(spy.scans, self.SCANS_SHARED)
-        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT >= 2 else 0,
+        self.assertEqual(spy.count(LAYER_SQL), self.IN_A_LAYER,
                          "from layout 2 on every KNN stays inside one layer")
         # Two stamps, embed_id and unit_norm, each read once.
         self.assertEqual((spy.count(META_SQL), spy.count(COUNT_SQL)),
@@ -648,7 +653,7 @@ class HookSingleScanTest(VaultCase):
         self.assertEqual((spy.opens, spy.knn), (1, self.KNN_SHARED),
                          "connections opened on kb-index.db, KNN statements run")
         self.assertEqual(spy.scans, self.SCANS_SHARED)
-        self.assertEqual(spy.count(LAYER_SQL), 2 if self.LAYOUT >= 2 else 0)
+        self.assertEqual(spy.count(LAYER_SQL), self.IN_A_LAYER)
 
     def test_hook_does_not_load_kb_recall_a_second_time(self):
         loads: list = []
@@ -792,6 +797,7 @@ class _OldLayout:
     COUNTS_SHARED = 1
     COUNTS_APART = 2
     SCANS_SHARED = (1, 0, 0)
+    IN_A_LAYER = 0
 
 
 class _BitLayout:
@@ -802,6 +808,29 @@ class _BitLayout:
     LAYOUT = 3
     KNN_SHARED = 2
     SCANS_SHARED = (0, 2, 2)
+
+
+class _BitLayoutVault(_BitLayout):
+    """The vault fixture on layout 3. Its memory layer holds two documents
+    with exactly the query's vector (m-retracted and m-superseded), a tie the
+    shortlist cannot order, so the memory search scans the floats of its
+    layer after its shortlist. The wiki search does not."""
+
+    KNN_SHARED = 3
+    SCANS_SHARED = (1, 2, 2)
+    KNN_APART = 3
+    IN_A_LAYER = 3
+
+    def untie(self) -> None:
+        """Give m-superseded a vector of its own, next to the query's."""
+        conn = _kbindex.connect()
+        path = str(self.vault / "09-memory" / "m-superseded.md")
+        _kbindex.upsert(conn, path=path, layer="memory", status="superseded",
+                        body="retrieval hook, replaced",
+                        vector=[0.9, 0.31, 0.2, 0.1] + PAD, file_hash="ms2",
+                        title="m-superseded", created="2026-06-01")
+        conn.commit()
+        conn.close()
 
 
 class SearchMemoOldLayoutTest(_OldLayout, SearchMemoTest):
@@ -820,7 +849,17 @@ class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
     pass
 
 
-class SharedIndexBitLayoutTest(_BitLayout, SharedIndexTest):
+class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
+
+    def test_without_a_tie_in_a_pool_no_float_vector_is_scanned(self):
+        self.untie()
+        spy = IndexSpy()
+        with spy.watch():
+            on = self._shared_hits(PROMPT, "minmax")
+        self.assertEqual((spy.opens, spy.scans), (1, (0, 2, 2)))
+        self.assertTrue(on[0] and on[1])
+        with patch.dict(os.environ, {"KB_LAYER_SHORTLIST": "0"}):
+            self.assertEqual(self._shared_hits(PROMPT, "minmax"), on)
 
     def test_the_hits_are_those_of_the_same_index_with_the_shortlist_off(self):
         """And with it off the float vectors of each layer are scanned again,
@@ -838,7 +877,19 @@ class SharedIndexBitLayoutTest(_BitLayout, SharedIndexTest):
         self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
 
-class HookSingleScanBitLayoutTest(_BitLayout, HookSingleScanTest):
+class HookSingleScanBitLayoutTest(_BitLayoutVault, HookSingleScanTest):
+
+    def test_hook_without_a_tie_in_a_pool_scans_no_float_vector(self):
+        self.untie()
+        spy = IndexSpy()
+        with self._env(), spy.watch():
+            ctx = self._context(self._run_hook())
+        self.assertIn("KennisBank-wiki", ctx)
+        self.assertIn("KennisBank-geheugen", ctx)
+        self.assertEqual((spy.opens, spy.scans), (1, (0, 2, 2)),
+                         "one connection; 2 bit scans, 2 reads of exact distances")
+        with self._env(KB_LAYER_SHORTLIST="0"):
+            self.assertEqual(self._context(self._run_hook()), ctx)
 
     def test_hook_with_the_shortlist_off_scans_the_floats_and_says_the_same(self):
         with self._env():

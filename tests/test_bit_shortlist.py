@@ -13,6 +13,9 @@ What these tests pin:
     whenever the shortlist holds the pool's true candidates. "Holds" is checked
     in Python per query, with the bound that does not depend on the order
     sqlite-vec gives equal Hamming distances;
+  - also between documents at exactly the same distance: the order among
+    those is sqlite-vec's own, so a pool with such a tie in it is read from
+    the exact scan after all;
   - the limit: a nearest neighbour whose bits differ from the query's in more
     places than those of a shortlist's worth of other documents is NOT found.
     A fixture built for that shows it, and shows it found by a shortlist that
@@ -290,23 +293,24 @@ class ShortlistExactTest(IndexCase):
             _kbindex.search(self.v3, query_vector=self.queries[0], layers=("raw",)), [])
         self.assertEqual(trace.scans(), (0, 1, 0), "nothing shortlisted, nothing read")
 
-    def test_a_zero_vector_is_answered_and_its_ties_are_not_pinned(self):
+    def test_a_zero_vector_is_answered_by_the_exact_scan(self):
         """Every unit vector is equally far from the zero vector, give or take
-        float32 rounding: the whole layer is one tie. The shortlist answers
-        with the same distances as the float scan. WHICH of the equally far
-        documents it names is not the float scan's choice: two different
-        vectors at exactly the same distance come in the order of their bits,
-        not in the order sqlite-vec stores them. Copies of one vector do keep
-        the float scan's order (TieOrderTest)."""
+        float32 rounding: the layer is full of ties between DIFFERENT vectors,
+        and which of those the float scan names first is its own business.
+        The search sees the ties and takes the exact scan's answer."""
         zero = [0.0] * DIM
         case = dict(query_vector=zero, layers=("wiki",), fusion="cos", k=20)
+        trace = self.trace(self.v3)
         got = _kbindex.search(self.v3, **case)
-        exact = self.exact(**case)
+        self.assertEqual(trace.scans(), (1, 1, 1), "shortlist, then the exact scan")
         self.assertEqual(len(got), 20)
-        self.assertEqual([h["cos"] for h in got], [h["cos"] for h in exact])
         self.assertLess(len({h["cos"] for h in got}), 20, "vacuous: no tie in the pool")
-        for hit in got:
-            self.assertAlmostEqual(hit["cos"], 0.5, places=5)
+        self.assertEqual(got, self.exact(**case))
+        # Not compared with the layout 2 index: its float scan orders these
+        # ties differently (another chunk size), which is why the order is
+        # taken from the scan of this table and not worked out.
+        self.assertEqual(sorted(h["cos"] for h in got),
+                         sorted(h["cos"] for h in _kbindex.search(self.v2, **case)))
 
     def test_a_query_of_another_dimension_fails_as_it_did(self):
         short = [0.5] * (DIM - 8)
@@ -548,9 +552,11 @@ class UnchangedTest(IndexCase):
 class TieOrderTest(EnvCase):
     """Documents at exactly the same distance: the same vector stored twice.
 
-    The float scan returns them in the order sqlite-vec has them. The
-    shortlist returns them in the order of the bit scan, which on the same
-    table is the same order, and the sort on exact distance keeps it."""
+    sqlite-vec promises no order among those, and the float scan returns them
+    in an order of its own. Sorting the shortlist on exact distance cannot
+    know that order. So a pool that has a tie in it, or one right at its cut,
+    is not taken from the shortlist: the search runs the exact scan of the
+    layer and returns that. It costs one float scan, only for such a query."""
 
     def setUp(self):
         super().setUp()
@@ -563,26 +569,70 @@ class TieOrderTest(EnvCase):
                 "path": f"memory/m{n:02d}.md", "layer": "memory", "status": "current",
                 "body": "copy", "vector": base[n % 12], "file_hash": f"m{n}",
                 "title": f"m {n}", "created": "2026-06-01"})
+        # A layer where only the far end holds copies: twenty distinct
+        # vectors near the query, then four copies of one far away.
+        self.near = [rng.gauss(0.0, 1.0) for _ in range(DIM)]
+        for n in range(20):
+            self.docs.append({
+                "path": f"wiki/w{n:02d}.md", "layer": "wiki", "status": "current",
+                "body": "near", "vector": [v + rng.gauss(0.0, 0.2) for v in self.near],
+                "file_hash": f"w{n}", "title": f"w {n}", "created": "2026-06-01"})
+        far = [-v for v in self.near]
+        for n in range(20, 24):
+            self.docs.append({
+                "path": f"wiki/w{n:02d}.md", "layer": "wiki", "status": "current",
+                "body": "far", "vector": far, "file_hash": f"w{n}",
+                "title": f"w {n}", "created": "2026-06-01"})
         self.conn = _index(3, self.docs)
         self.addCleanup(self.conn.close)
         self.queries = [[v + rng.gauss(0.0, 0.3) for v in base[i]] for i in (0, 5, 11)]
 
-    def test_duplicates_come_in_the_order_of_the_exact_search(self):
+    def test_a_pool_with_copies_in_it_is_the_exact_search(self):
         for query in self.queries:
-            # 6 and 10 cut a group of four copies in two; 4 and 20 do not.
+            # 6 and 10 cut a group of four copies in two; 4 and 20 hold whole
+            # groups.
             for pool in (4, 6, 10, 20):
                 with self.subTest(pool=pool):
                     case = dict(query_vector=query, layers=("memory",), k=pool,
                                 fusion="cos", pool=pool)
                     trace = self.trace(self.conn)
                     got = _kbindex.search(self.conn, **case)
-                    self.assertEqual(trace.scans(), (0, 1, 1))
+                    self.assertEqual(trace.scans(), (1, 1, 1),
+                                     "shortlist, a tie seen, the exact scan")
                     with self.env(KB_LAYER_SHORTLIST=0):
                         exact = _kbindex.search(self.conn, **case)
-                    self.assertEqual([h["cos"] for h in got], [h["cos"] for h in exact])
-                    self.assertEqual([h["path"] for h in got], [h["path"] for h in exact])
+                    self.assertEqual(got, exact)
                     self.assertEqual(len({h["cos"] for h in got[:4]}), 1,
                                      "vacuous: the first four are not copies")
+
+    def test_copies_beyond_the_pool_cost_nothing(self):
+        """The wiki layer of this fixture: 20 distinct vectors near the query
+        and four copies far away. A pool that stops before the copies has no
+        tie to settle and stays on the shortlist."""
+        for pool in (5, 19):
+            with self.subTest(pool=pool):
+                case = dict(query_vector=self.near, layers=("wiki",), k=pool,
+                            fusion="cos", pool=pool)
+                trace = self.trace(self.conn)
+                got = _kbindex.search(self.conn, **case)
+                self.assertEqual(trace.scans(), (0, 1, 1))
+                with self.env(KB_LAYER_SHORTLIST=0):
+                    self.assertEqual(got, _kbindex.search(self.conn, **case))
+        # 20: the pool ends on the last distinct vector and the next one is a
+        # copy of the one after it, not of the last in the pool. Still no tie.
+        trace = self.trace(self.conn)
+        _kbindex.search(self.conn, query_vector=self.near, layers=("wiki",), k=20,
+                        fusion="cos", pool=20)
+        self.assertEqual(trace.scans(), (0, 1, 1))
+        # 21 takes one of the four copies: a tie at the cut.
+        trace = self.trace(self.conn)
+        got = _kbindex.search(self.conn, query_vector=self.near, layers=("wiki",), k=21,
+                              fusion="cos", pool=21)
+        self.assertEqual(trace.scans(), (1, 1, 1))
+        with self.env(KB_LAYER_SHORTLIST=0):
+            self.assertEqual(got, _kbindex.search(
+                self.conn, query_vector=self.near, layers=("wiki",), k=21,
+                fusion="cos", pool=21))
 
 
 class MemoTest(IndexCase):
