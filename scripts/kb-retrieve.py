@@ -313,8 +313,10 @@ def _one_index_read():
     they still call index_is_gated, wiki_hits and memory_hits, and those still
     run the same search.
 
-    Fail-open: with no kb-recall, or one from before shared_index existed
-    (half an upgrade), the blocks run as they did, each on its own connection.
+    Fail-open, for half an upgrade either way: with no kb-recall, or one from
+    before shared_index existed, the blocks run as they did, each on its own
+    connection; with a _kbindex from before SearchMemo they share the
+    connection and each runs its own statements (kb_recall._IndexRead).
     """
     try:
         return kb_recall.shared_index()
@@ -327,9 +329,9 @@ def _memory_block(qvec, prompt, cfg, hits_fn=None):
 
     hits_fn: optionele injectable callable met dezelfde signatuur als
     kb_recall.memory_hits (qvec, query_text, k, min_cos) -> list.
-    Standaard de memory_hits van de module-globale kb_recall: dezelfde module
-    als het wiki-blok, zodat beide blokken binnen _one_index_read() een
-    verbinding delen. Testbaar zonder Ollama door hits_fn=<stub> mee te geven
+    Default: memory_hits of the module-global kb_recall, the same module the
+    wiki block uses, so both blocks share one connection inside
+    _one_index_read(). Testable without Ollama by passing hits_fn=<stub>
     (MINOR 2).
     """
     try:

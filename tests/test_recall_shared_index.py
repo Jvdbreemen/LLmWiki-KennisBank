@@ -371,6 +371,16 @@ class SharedIndexTest(VaultCase):
         self.assertEqual((spy.count(META_SQL), spy.count(COUNT_SQL)),
                          (2, self.COUNTS_SHARED))
 
+    def test_a_call_outside_a_block_closes_its_connection(self):
+        spy = IndexSpy()
+        with spy.watch():
+            self.assertTrue(self.kb.index_is_gated())
+            self._hits(PROMPT, "cos")
+        self.assertEqual(spy.opens, 3)
+        for conn in spy.connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     def test_the_shared_connection_is_closed_and_not_reused_afterwards(self):
         spy = IndexSpy()
         with spy.watch():
@@ -704,6 +714,35 @@ class HookSingleScanTest(VaultCase):
             ctx = self._context(self._run_hook())
         self.assertIn("KennisBank-wiki", expected)
         self.assertEqual(ctx, expected)
+
+
+    def test_hook_works_with_a_kbindex_that_has_no_memo(self):
+        """Half an upgrade the other way (new hook and kb-recall, a _kbindex
+        from before SearchMemo): the blocks share the connection and nothing
+        else. It used to raise inside the block, and the hook then reported
+        the index as absent."""
+        real = _kbindex.search
+
+        def old_search(conn, *, query_vector, query_text="", k=8, layers=None,
+                       statuses=("current",), min_cos=0.0, fusion="rrf"):
+            return real(conn, query_vector=query_vector, query_text=query_text, k=k,
+                        layers=layers, statuses=statuses, min_cos=min_cos, fusion=fusion)
+
+        spy = IndexSpy()
+        with self._env():
+            expected = self._blocks_one_by_one()
+            memo = _kbindex.SearchMemo
+            with patch.object(_kbindex, "search", old_search), spy.watch():
+                del _kbindex.SearchMemo
+                try:
+                    payload = self._run_hook()
+                finally:
+                    _kbindex.SearchMemo = memo
+        self.assertIn("KennisBank-wiki", expected)
+        self.assertIn("KennisBank-geheugen", expected)
+        self.assertEqual(self._context(payload), expected)
+        self.assertIs(payload.get("suppressOutput"), True)
+        self.assertEqual(spy.opens, 1, "the connection is still shared")
 
 
 class _OldLayout:

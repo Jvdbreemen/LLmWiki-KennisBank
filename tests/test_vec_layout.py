@@ -791,13 +791,31 @@ class BuilderMigrationTest(unittest.TestCase):
 
     def test_an_index_of_another_model_is_rebuilt_not_migrated(self):
         self._old_index()
+        # A Mock that is asked afterwards, not one that raises: the builder
+        # catches whatever a migration raises and goes on.
         with patch.object(self.emb, "embed_id", lambda: "ollama:other"):
             with patch.object(_kbindex, "migrate_vec_layout",
-                              side_effect=AssertionError("a doomed index was migrated")):
+                              return_value=None) as migrate:
                 self._build()
             layout, snap = self._state()
+        migrate.assert_not_called()
         self.assertEqual(layout, 2)
         self.assertIn(("embed_id", "ollama:other"), snap["meta"])
+
+    def test_an_index_without_normalised_vectors_is_rebuilt_not_migrated(self):
+        """The other half of the same gate: such an index is thrown away a few
+        lines further on, so copying its vectors first is eleven seconds for
+        nothing."""
+        self._old_index()
+        with closing(_kbindex.connect()) as conn:
+            _kbindex.meta_set(conn, "unit_norm", "0")
+        with patch.object(_kbindex, "migrate_vec_layout", return_value=None) as migrate:
+            self._build()
+        migrate.assert_not_called()
+        layout, snap = self._state()
+        self.assertEqual(layout, 2)
+        self.assertIn(("unit_norm", "1"), snap["meta"])
+        self.assertEqual(len(snap["docs"]), 7)
 
     def test_a_failed_migration_leaves_a_working_old_index(self):
         before = self._old_index()

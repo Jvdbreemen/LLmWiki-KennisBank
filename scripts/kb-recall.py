@@ -127,11 +127,16 @@ class _IndexRead:
     A shared read (see shared_index) carries a _kbindex.SearchMemo, so the
     meta stamps and the KNN rows are read once for every caller in the block.
     A read of its own has no memo and runs every statement itself.
+
+    Half an upgrade (this file next to a _kbindex from before SearchMemo)
+    shares the connection and nothing else: no memo, and search() is then
+    called without one, as that older search() expects.
     """
 
     def __init__(self, shared: bool = False):
         self.conn = _open_ro_checked(_kbindex.index_path())
-        self.memo = _kbindex.SearchMemo(self.conn) if shared else None
+        memo = getattr(_kbindex, "SearchMemo", None) if shared else None
+        self.memo = memo(self.conn) if memo is not None else None
 
     def meta(self, key: str) -> "str | None":
         if self.memo is not None:
