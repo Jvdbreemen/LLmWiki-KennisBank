@@ -356,6 +356,44 @@ def _memory_block(qvec, prompt, cfg, hits_fn=None):
     return "\n".join(lines)
 
 
+#: How often a cold model is looked up while the detached warm-up loads it.
+_COLD_POLL = 0.1
+
+
+def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
+    """The query vector, or None when it is not there within `timeout` seconds.
+
+    Ollama ties a model load to the client that asked for it and aborts the
+    load when that client hangs up. Asking a cold model with a 2 s budget
+    therefore undoes the very load the next prompt needs. So a model that is
+    known to be cold is loaded by the detached warm-up, which waits for it, and
+    this hook only looks whether it became ready. A small model that loads
+    inside the budget still answers this prompt.
+
+    Every other answer keeps the direct request: loaded, cannot tell (another
+    provider, a remote endpoint), an embedding module from before
+    is_resident, or no warm-up running (it is rate-limited).
+    """
+    import time
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    end, left = clock() + timeout, timeout
+    try:
+        if emb.is_resident(timeout=0.1) is False:
+            emb.warm_async()
+            if _warm_already_running(emb):
+                while clock() + _COLD_POLL < end:
+                    sleep(_COLD_POLL)
+                    if emb.is_resident(timeout=0.1):
+                        break
+                else:
+                    return None
+                left = max(end - clock(), _COLD_POLL)
+    except Exception:
+        pass
+    return emb.embed_query(prompt, timeout=left)
+
+
 def main() -> None:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -383,7 +421,7 @@ def main() -> None:
     # niets deze prompt (fail-soft: een miss, geen breuk) en vuren een detached
     # warm zodat de VOLGENDE prompt hot is. Nooit blokkeren, nooit 2x embedden.
     timeout = _prompt_embed_timeout(cfg)
-    qvec = emb.embed_query(prompt, timeout=timeout)
+    qvec = _embed_within_budget(emb, prompt, timeout)
     if qvec is None:
         # Stil terugkeren was hier de fout: de gebruiker denkt dan dat de
         # kennisbank meekeek terwijl er niets is opgehaald. Melden dus, en

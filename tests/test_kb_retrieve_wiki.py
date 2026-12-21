@@ -93,7 +93,8 @@ class WikiBlockTest(unittest.TestCase):
         self.emb.warm_async = Mock()
         prompt = "een relevante vraag over het artikel"
 
-        with self._prompt_env():
+        # Residency "cannot tell": the test never asks a real Ollama.
+        with self._prompt_env(), patch.object(self.emb, "is_resident", return_value=None):
             with patch.object(
                 sys,
                 "stdin",
