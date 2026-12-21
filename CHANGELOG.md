@@ -9,39 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Prompt hook: one index connection and one KNN scan per prompt, same output.**
+- **Prompt hook: one read-only index connection per prompt.**
   `kb-retrieve.py` asks three things of `kb-index.db` for every prompt: can the index enforce its relevance gate, the
-  wiki hits, the memory hits. Each opened its own read-only connection (with a vec0 load), and both searches ran the
-  same brute-force KNN over every stored vector, because the KNN has no layer filter and the layers are separated
-  afterwards. The hook now runs both blocks inside `kb_recall.shared_index()`: one connection, one read of the
-  `embed_id` and `unit_norm` stamps, one document count and one KNN. `_kbindex.search()` takes an optional `memo`
-  (`SearchMemo`) that keeps the KNN rows per query vector and pool size; without it, and for every other caller
-  (`kb-mcp`, `kb-eval`, `kb-presearch`, `kb-ask`), nothing changes. `_memory_block` no longer loads a second copy of
-  `kb-recall.py`. No schema change, no pool change, no rebuild: `index_is_gated`, `wiki_hits`, `memory_hits` and
-  `recall_hits` keep their signatures, and inside the block they return what they return outside it.
-  Tests: `tests/test_recall_shared_index.py` (33): equal hits (order, score, cos, fts) for rrf, cos and minmax, with
-  and without query text and with `KB_MEMORY_FTS=1`; 1 connection and 1 KNN statement per hook call where the old
-  code measured 3 and 2 in the same test; `memory_recall` off runs no memory search; a missing index, an index of
-  another embed model and an ungated index behave as before; another thread never gets the shared connection.
-  The time saved per prompt is not measured yet.
+  wiki hits, the memory hits. Each opened its own read-only connection (with a vec0 load) and read the `embed_id` and
+  `unit_norm` stamps itself. The hook now runs both blocks inside `kb_recall.shared_index()`: one connection, one read
+  of each stamp. `_kbindex.search()` takes an optional `memo` (`SearchMemo`) that keeps what several searches on one
+  connection have in common, the KNN rows included, per query vector, pool size and layer. Without a memo, and for
+  every other caller (`kb-mcp`, `kb-eval`, `kb-presearch`, `kb-ask`), nothing changes: `index_is_gated`, `wiki_hits`,
+  `memory_hits` and `recall_hits` keep their signatures, and inside the block they return what they return outside
+  it. `_memory_block` no longer loads a second copy of `kb-recall.py`.
+  What the shared read saves depends on the layout of the index (the next two entries). On layout 1, which is every
+  existing index until its first index run with this version, both searches ask the same KNN over every stored vector
+  and the second is answered from the memo: one large scan per prompt where there were two, and the output is
+  byte for byte what v0.41.0 gave. On layout 2 each search scans its own layer, and the shared read saves two
+  connection opens and the repeated stamps.
+  Half an upgrade fails open both ways: a hook next to a `kb-recall.py` from before `shared_index` runs the blocks on
+  connections of their own, and a `kb-recall.py` next to a `_kbindex.py` from before `SearchMemo` shares the
+  connection without a memo.
+  Tests: `tests/test_recall_shared_index.py` (70, every class on both layouts): equal hits (order, score, cos, fts)
+  for rrf, cos and minmax, with and without query text and with `KB_MEMORY_FTS=1`; 1 connection per hook call where
+  the old code measured 3 in the same test; `memory_recall` off runs no memory search; a missing index, an index of
+  another embed model and an ungated index behave as before; another thread never gets the shared connection; both
+  half upgrades.
 
 - **Index layout 2: the vector table is stored per layer, and an existing index migrates itself.**
   `vec_docs` keeps its name and gets `layer TEXT PARTITION KEY`, so sqlite-vec stores the wiki vectors and the memory
   vectors in chunks of their own. `_kbindex.ensure_schema` creates the new table and stamps `meta.schema_version`;
   `_kbindex.upsert` files each vector under its layer; `_kbindex.vec_layout(conn)` tells the two layouts apart from
-  the table definition itself (not from the stamp, which can disagree with a table that older code made). This entry
-  changes storage only: every search still runs the statement it ran before and returns the same rows.
-  An index made by an older version keeps working as it is, for reading and for writing, and
-  `kb-experience-index.db`, which shares `ensure_schema`, keeps its old table until it is rebuilt.
+  the table definition itself (not from the stamp, which can disagree with a table that older code made).
+  An index made by an older version keeps working as it is, for reading and for writing. `kb-experience-index.db`,
+  which shares `ensure_schema`, keeps its old table, also across a rebuild: `build-experience-index.py` copies the
+  existing file before it refills it. Only a projection built where no file exists gets layout 2.
   `build-kb-index.py` migrates an index it keeps (same embed model, normalised vectors) with
   `_kbindex.migrate_vec_layout`: in place, in one transaction, before the embed probe and without the embed backend,
   because the vectors are copied byte for byte inside the file. A prompt that arrives meanwhile reads the old table
   until the commit and the new one after it; a run that is stopped halfway changes nothing and the next run starts
   again. The file is not replaced, because Windows refuses to replace or unlink an index that a reader holds. A failed
   migration is reported on stderr and the run goes on with the old layout. Measured on a synthetic index of 12,829
-  vectors of 2560 dimensions: 9.5-10.9 s (3 runs), every vector identical afterwards, a second process that kept
-  querying saw no error. The page cache of the migrating connection is raised to 64 MiB for the duration: with
-  SQLite's default of 2 MB the same copy took 215 s.
+  vectors of 2560 dimensions: 9.5-10.9 s over three runs and 11.3 s in one independent review run, every vector
+  identical afterwards, a second process that kept querying saw no error. The page cache of the migrating connection
+  is raised to 64 MiB for the duration: with SQLite's default of 2 MB the same copy took 215 s.
+  **There is no way back** other than a rebuild, and the migration starts by itself at the first index run after the
+  upgrade (session start launches one).
   **Older code writing into a layout 2 index** (a rollback of the tooling after the migration, a second checkout of an
   older version on the same vault, an old builder still running while the migration commits): its insert names no
   layer, succeeds, and leaves the vector in a partition of its own, where a search for one layer never looks. A search
@@ -56,42 +65,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration now empties the log itself right after its commit (`_kbindex.empty_log`, `wal_checkpoint(TRUNCATE)`, three
   tries while a reader is in the middle of a read), reports when that did not work, and every index run empties a log
   of more than 8 MiB that an earlier writer left behind.
-  Tests: `tests/test_vec_layout.py` (44), with a layout 1 fixture built from the frozen v0.41.0 statements in
-  `tests/_legacy_index.py`.
+  **Visible in doctor.** The index job writes its output nowhere, so `doctor.sh` now has a `kb-index layout` line:
+  PASS on layout 2, WARN with the remedy on layout 1 (a migration that has not run yet, or keeps failing) and WARN
+  when vectors are filed outside the layer of their document.
+  Tests: `tests/test_vec_layout.py` (45), with a layout 1 fixture built from the frozen v0.41.0 statements in
+  `tests/_legacy_index.py`; `tests/test_doctor_index_layout.py` (6) runs the doctor block itself.
 
-- **A search for one layer reads that layer only (index layout 2).**
+- **A search for one layer reads that layer only (index layout 2). The wiki block of the prompt hook is ranked
+  differently by it, and that is not evaluated yet.**
   `_kbindex.search` with exactly one layer, on an index of layout 2, runs its KNN inside that layer's partition
   (`... AND layer = ?`) and takes a small candidate pool from it: `_kbindex.layer_pool(k)` = `max(20, k)`, capped at
   4096 (`LAYER_POOL_FLOOR`). The pool does not grow with k below 20, so the first three hits of a search for eight are
   the three hits of a search for three; a pool set by hand (`pool=`, `KB_LAYER_POOL`) is never smaller than k. The
-  pool over the whole corpus that kept a small layer from being
-  crowded out is not needed there, and neither is the document count. The lexical arm of such a search is restricted
-  to the same layer with a join on `docs`; the memory layer still has no lexical arm unless `KB_MEMORY_FTS=1`.
-  `SearchMemo` keeps KNN rows per layer, so the prompt hook now runs two small scans on its one connection (wiki,
-  memory) where it ran one large scan on layout 1.
+  pool over the whole corpus that kept a small layer from being crowded out is not needed there, and neither is the
+  document count. The lexical arm of such a search is restricted to the same layer with a join on `docs` and cut at
+  the same pool; the memory layer still has no lexical arm unless `KB_MEMORY_FTS=1`. `SearchMemo` keeps KNN rows per
+  layer, so the prompt hook runs two small scans on its one connection (wiki, memory) where it ran one large scan on
+  layout 1.
   **What stays the same:** an index of layout 1 runs the statements it always ran and returns the same rows
-  (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`); a search over several layers or over all of them
-  (`kb-mcp`, `kb-presearch`, `kb-ask`) is unchanged on both layouts; with fusion `cos` (the memory block of the prompt
-  hook) a single-layer search returns the same documents, order and scores as before.
-  **What changes, and is not evaluated yet:** with fusion `minmax` (the wiki block of the prompt hook) and `rrf`, the
-  score of a single-layer search is relative to that layer's pool of 20 instead of to as many as 4096 candidates of
-  every layer. The vector arm now spans the best to the 20th article, and the lexical arm ranks at most 20 articles
-  instead of at most 4096 documents, so one lexical rank is worth up to 0.3/19 where it could be worth as little as
-  0.3/4095: keywords can weigh more in the order of the wiki hits. No weight or threshold was changed. Run
-  `kb-eval.py` on both layers before deploying; `KB_LAYER_POOL=<n>` (or `pool=` on `search()`) sets the pool for such
-  a measurement. kb-eval asks 5 hits and the hook `retrieve_top_n` (3 by default): every k up to 20 gets the pool of
-  20, so the eval scores what the hook injects. Above 20 hits the pool is k and the scale moves with it
-  (`scripts/dev/rerank-eval.py --depth` above 20 measures another scoring than the hook).
-  **Also fixed by it:** above 4096 documents the old pool could no longer cover the corpus, and a layer whose
-  documents all ranked beyond the nearest 4096 came back empty. A partition cannot be crowded out.
+  (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`). The memory block of the prompt hook (fusion
+  `cos`, no lexical arm) returns the same documents, order and scores on layout 2. A search over several layers or
+  over all of them (`kb-mcp`, `kb-presearch`, `kb-ask`) runs the old statement on both layouts and returns the old
+  result, except between documents at exactly the same distance: sqlite-vec returns duplicate vectors in another
+  order from a partitioned table, so two duplicates can swap places and at the cut one can take the other's place.
+  **What changes (the wiki block, fusion `minmax`; also `rrf`):** the score of a single-layer search is relative to
+  that layer's pool of 20 instead of to as many as 4096 candidates of every layer.
+  - The vector arm spans the nearest to the 20th nearest article. An article outside those 20 gets no vector credit
+    and no cosine.
+  - Only the 20 best keyword matches of the layer count as keyword hits and pass the relevance floor on their words,
+    where up to 4096 matches of every layer did.
+  - Among those 20 one lexical rank is worth 0.3/19, where it could be worth as little as 0.3/4095.
+
+  So keywords can weigh more in the order of the hits, and they can also lose: an article that is the only keyword
+  match and the 25th nearest of its layer had its vector credit plus the lexical weight and has the lexical weight
+  alone now. In a probe with exactly that article v0.41.0 ranks it first (score 0.847, cosine 0.80) and layout 2
+  leaves it out of the top 3; `pool=4096` brings it back at 0.831. On synthetic data (random vectors, random words)
+  the top 3 of the wiki block had another document set than v0.41.0 in 99 of 100 queries on 300 wiki and 1500 memory
+  documents, and in the probes of two reviewers in 19 of 24, 71 of 120, 13 of 20 and 30 of 30; the memory block
+  differed in none. That measures the size of the change, not its quality. No pool gives the v0.41.0 ranking back:
+  with the whole layer as the pool one reviewer saw 117 of 120. No weight or threshold was changed.
+  **It switches on by itself:** the first index run after the upgrade migrates the index, and from the next prompt on
+  the wiki block is ranked this way. Run `kb-eval.py` on the wiki and the memory layer before this is released or
+  deployed; `KB_LAYER_POOL=<n>` (or `pool=` on `search()`) sets the pool for such a measurement. kb-eval asks 5 hits
+  and the hook `retrieve_top_n` (3 by default): every k up to 20 gets the pool of 20, so the eval scores what the hook
+  injects. Above 20 hits the pool is k and the scale moves with it (`scripts/dev/rerank-eval.py --depth` above 20
+  measures another scoring than the hook).
+  **Non-default modes that are not what they were on layout 2:** fusion `cos` with a lexical arm (`KB_WIKI_FUSION=cos`,
+  or `KB_MEMORY_FTS=1` with `cos`) scores a keyword hit outside the vector pool at the lowest cosine in the pool,
+  which in a pool of 20 is a high number that says nothing about the hit: use `cos` without a lexical arm.
+  `KB_MEMORY_FTS=1` turns on the per-layer lexical arm, not the arm TASK-128 measured: repeat that measurement on an
+  index of layout 1.
   `_experience.experience_hits` passes `pool=4096` and so keeps the pool it had: a projection mixes statuses in one
-  layer, and the status filter runs after the search.
+  layer, and the status filter runs after the search. Any other caller whose layer mixes statuses must do the same.
   Measured per prompt (wiki search plus memory search, fresh connection, vec0 loaded) on a synthetic index of 619 wiki
   and 12,210 memory vectors of 2560 dimensions, 30 queries, interleaved, while a firmware build was running: v0.41.0
-  932 ms median (repeat: 927), one shared scan on layout 1 514 ms, per layer on layout 2 382 ms. The wiki scan is
-  30 ms; the memory scan is 323 ms of the 382, because the memory layer is 95% of the vectors. Random vectors say
-  nothing about result quality.
-  Tests: `tests/test_layer_search.py` (29); `tests/test_recall_shared_index.py` now runs every class on both layouts.
+  932 ms median (repeat: 927), one shared scan on layout 1 514 ms, per layer on layout 2 382 ms. An independent
+  review run on an index of its own of the same shape: 1009, 603 and 417 ms. The wiki scan is about 30 ms; the memory
+  scan is 323 ms of the 382, because the memory layer is 95% of the vectors. Random vectors say nothing about result
+  quality. Not measured on a real vault.
+  Tests: `tests/test_layer_search.py` (36); `tests/test_recall_shared_index.py` runs every class on both layouts;
+  `tests/test_experience_recall.py` (+1).
+
+### Fixed
+
+- **A small layer came back empty once the index held more than 4096 documents** (index layout 2 only).
+  The candidate pool of a search covered the whole corpus so that no layer could be crowded out (TASK-10), until the
+  corpus outgrew what sqlite-vec accepts for k: from 4097 documents on, a layer whose documents all ranked beyond the
+  nearest 4096 returned nothing. A search for one layer now reads that layer's partition, which cannot be crowded
+  out. An index of layout 1 keeps the old behaviour until it is migrated. Test:
+  `tests/test_layer_search.py::StarvationTest`.
 
 ## [0.41.0] - 2026-12-07
 
