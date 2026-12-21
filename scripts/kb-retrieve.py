@@ -21,6 +21,7 @@ Output contract (verified against the local caveman UserPromptSubmit hook):
 
 Requires KENNISBANK_VAULT in the environment (set in the global settings env).
 """
+import contextlib
 import importlib.util as _ilu
 import json
 import math
@@ -300,22 +301,38 @@ def _provenance_tag(path: str) -> str:
         return ""
 
 
+def _one_index_read():
+    """One index connection and one KNN scan for the wiki and the memory block.
+
+    Both blocks search the same index with the same query vector. Inside
+    kb_recall.shared_index() they do it on one read-only connection and share
+    the KNN rows, where the gate check and each block used to open their own
+    and each block ran the scan again. What the blocks return is unchanged:
+    they still call index_is_gated, wiki_hits and memory_hits, and those still
+    run the same search.
+
+    Fail-open: with no kb-recall, or one from before shared_index existed
+    (half an upgrade), the blocks run as they did, each on its own connection.
+    """
+    try:
+        return kb_recall.shared_index()
+    except Exception:
+        return contextlib.nullcontext()
+
+
 def _memory_block(qvec, prompt, cfg, hits_fn=None):
     """Additief memory-blok via kb-recall. Leeg bij geen hits / fail-soft.
 
     hits_fn: optionele injectable callable met dezelfde signatuur als
     kb_recall.memory_hits (qvec, query_text, k, min_cos) -> list.
-    Standaard wordt kb-recall.py via importlib geladen. Testbaar zonder
-    Ollama door hits_fn=<stub> mee te geven (MINOR 2).
+    Standaard de memory_hits van de module-globale kb_recall: dezelfde module
+    als het wiki-blok, zodat beide blokken binnen _one_index_read() een
+    verbinding delen. Testbaar zonder Ollama door hits_fn=<stub> mee te geven
+    (MINOR 2).
     """
     try:
         if hits_fn is None:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location(
-                "kb_recall", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kb-recall.py"))
-            kb = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(kb)
-            hits_fn = kb.memory_hits
+            hits_fn = kb_recall.memory_hits
         params = retrieve_params(cfg)
         hits = hits_fn(qvec, query_text=prompt, k=int(params["memory_top_n"]),
                        min_cos=params["memory_min_cos"],
@@ -378,19 +395,23 @@ def main() -> None:
             pass  # fail-open blijft leidend: een melding mag nooit de prompt breken
         return
 
-    wiki_text = _wiki_block(prompt, emb, vault_root, cfg, qvec)
-    no_index = wiki_text is _NO_INDEX
-    if no_index:
-        wiki_text = ""
-
     mem_text = ""
     try:
         import _settings
         memory_on = _settings.get("memory_recall", True)
     except Exception:
         memory_on = True
-    if memory_on:
-        mem_text = _memory_block(qvec, prompt, cfg)
+
+    # Both blocks on one index connection and one KNN scan (noord-ster #1).
+    # Each block keeps its own gate, notice and fail-soft behaviour: the
+    # shared read changes where the connection comes from, nothing else.
+    with _one_index_read():
+        wiki_text = _wiki_block(prompt, emb, vault_root, cfg, qvec)
+        no_index = wiki_text is _NO_INDEX
+        if no_index:
+            wiki_text = ""
+        if memory_on:
+            mem_text = _memory_block(qvec, prompt, cfg)
 
     parts = [t for t in (wiki_text, mem_text) if t]
     if not parts and no_index:

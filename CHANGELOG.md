@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Prompt hook: one index connection and one KNN scan per prompt, same output.**
+  `kb-retrieve.py` asks three things of `kb-index.db` for every prompt: can the index enforce its relevance gate, the
+  wiki hits, the memory hits. Each opened its own read-only connection (with a vec0 load), and both searches ran the
+  same brute-force KNN over every stored vector, because the KNN has no layer filter and the layers are separated
+  afterwards. The hook now runs both blocks inside `kb_recall.shared_index()`: one connection, one read of the
+  `embed_id` and `unit_norm` stamps, one document count and one KNN. `_kbindex.search()` takes an optional `memo`
+  (`SearchMemo`) that keeps the KNN rows per query vector and pool size; without it, and for every other caller
+  (`kb-mcp`, `kb-eval`, `kb-presearch`, `kb-ask`), nothing changes. `_memory_block` no longer loads a second copy of
+  `kb-recall.py`. No schema change, no pool change, no rebuild: `index_is_gated`, `wiki_hits`, `memory_hits` and
+  `recall_hits` keep their signatures, and inside the block they return what they return outside it.
+  Tests: `tests/test_recall_shared_index.py` (33): equal hits (order, score, cos, fts) for rrf, cos and minmax, with
+  and without query text and with `KB_MEMORY_FTS=1`; 1 connection and 1 KNN statement per hook call where the old
+  code measured 3 and 2 in the same test; `memory_recall` off runs no memory search; a missing index, an index of
+  another embed model and an ungated index behave as before; another thread never gets the shared connection.
+  The time saved per prompt is not measured yet.
+
 ## [0.41.0] - 2026-12-07
 
 ### Added

@@ -364,9 +364,63 @@ def _minmax(values: dict) -> dict:
     return {k: (v - lo) / (hi - lo) for k, v in values.items()}
 
 
+def _knn(conn: sqlite3.Connection, blob: bytes, pool: int) -> list:
+    """The vector arm: brute-force vec0 KNN, (doc_id, L2 distance) rows."""
+    return conn.execute(
+        "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
+        "ORDER BY distance LIMIT ?",
+        (blob, pool)).fetchall()
+
+
+class SearchMemo:
+    """What several search() calls on ONE connection may compute once.
+
+    The prompt hook searches the same index twice with the same query vector,
+    once per layer. Three things in search() do not depend on the layer, the
+    statuses, the floor or the fusion mode: the document count, the unit_norm
+    flag, and the KNN rows -- the KNN SQL has no layer filter, the layers are
+    separated afterwards in Python. A memo keeps those three, so the second
+    search skips the scan (the expensive part: every stored vector is read)
+    instead of repeating it.
+
+    The result cannot differ from a search without a memo, by construction:
+
+      - KNN rows are kept per (query blob, pool). The pool is the LIMIT, and it
+        depends on k; a search with another k or another query vector runs its
+        own KNN and never reads rows of a query it did not ask.
+      - The memo holds its connection and search() refuses a memo of another
+        one, so rows of one database never answer a query on another.
+
+    One memo lives as long as its connection is used for one prompt. It is
+    not a cache across prompts and holds no document that was not just read.
+    """
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self._total = None
+        self._meta: dict = {}
+        self._knn: dict = {}
+
+    def total(self) -> int:
+        if self._total is None:
+            self._total = count(self.conn)
+        return self._total
+
+    def meta(self, key: str) -> "str | None":
+        if key not in self._meta:
+            self._meta[key] = meta_get(self.conn, key)
+        return self._meta[key]
+
+    def knn(self, blob: bytes, pool: int) -> list:
+        key = (blob, pool)
+        if key not in self._knn:
+            self._knn[key] = _knn(self.conn, blob, pool)
+        return self._knn[key]
+
+
 def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
            k: int = 8, layers=None, statuses=("current",), min_cos: float = 0.0,
-           fusion: str = "rrf") -> list:
+           fusion: str = "rrf", memo: "SearchMemo | None" = None) -> list:
     """Hybride zoek: vec0 KNN + FTS5, gefuseerd met RRF.
 
     `min_cos` is een relevantie-ondergrens op de COSINUS, niet op de
@@ -394,16 +448,21 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         pool landt bij 1.0, ook voor een off-topic vraag. Daarom blijft
         ``min_cos`` in ELKE modus op de rauwe cosinus drempelen en mag geen
         genormaliseerde score ooit een gate worden.
+
+    ``memo`` (optional, see SearchMemo) lets a caller that searches the same
+    connection more than once reuse the document count, the unit_norm flag
+    and the KNN rows. None, the default, runs every statement itself. The
+    rows returned are the same either way.
     """
-    total = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
+    if memo is not None and memo.conn is not conn:
+        raise ValueError("SearchMemo belongs to another connection")
+    total = count(conn) if memo is None else memo.total()
     # vec0 accepteert maximaal k=4096; daarboven gooit de MATCH-query een
     # OperationalError die buiten de FTS-try valt en recall stil op [] zet.
     # De total-term blijft: die voorkomt layer-starvation (TASK-10).
     pool = min(max(k * 4, 20, total), VEC0_MAX_K)
-    vec_rows = conn.execute(
-        "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
-        "ORDER BY distance LIMIT ?",
-        (_serialize(unit(query_vector)), pool)).fetchall()
+    blob = _serialize(unit(query_vector))
+    vec_rows = _knn(conn, blob, pool) if memo is None else memo.knn(blob, pool)
     vec_ranking = [r[0] for r in vec_rows]
     cos_by_id = {r[0]: _cosine_from_l2(r[1]) for r in vec_rows}
     rankings = [vec_ranking]
@@ -469,7 +528,11 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
     # Alleen drempelen als de index expliciet genormaliseerd is; ontbreekt de
     # vlag (index van vóór deze wijziging) dan blijft het gedrag ongewijzigd
     # tot de eerstvolgende herbouw.
-    gate = min_cos if (min_cos > 0.0 and meta_get(conn, "unit_norm") == "1") else 0.0
+    gate = 0.0
+    if min_cos > 0.0:
+        unit_norm = (meta_get(conn, "unit_norm") if memo is None
+                     else memo.meta("unit_norm"))
+        gate = min_cos if unit_norm == "1" else 0.0
     out = []
     for doc_id, score in fused.items():
         row = meta.get(doc_id)
