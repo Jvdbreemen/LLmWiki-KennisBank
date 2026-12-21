@@ -798,9 +798,13 @@ def vector_projection_compatible(conn, *, embed_id: str, query_dim: int) -> bool
 def experience_hits(conn, *, query_vector, query_text: str = "", k: int = 3,
                     statuses=("validated",)) -> list[dict]:
     pool = max(12, min(max(int(k), 1) * 4, 100))
+    # The candidate pool covers the whole layer, as it always did. A projection
+    # holds every status in one layer and the status filter runs after the
+    # search, so a pool sized for the hits asked for (the default on an index
+    # that stores vectors per layer) could be filled by unreviewed candidates.
     rows = _kbindex.search(conn, query_vector=query_vector, query_text=query_text,
                            k=pool, layers=("experience",), statuses=statuses,
-                           min_cos=0.2, fusion="rrf")
+                           min_cos=0.2, fusion="rrf", pool=_kbindex.VEC0_MAX_K)
     result = []
     for row in rows:
         if not row["fts"] and float(row.get("cos") or 0.0) < 0.2:

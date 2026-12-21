@@ -21,6 +21,7 @@ Output contract (verified against the local caveman UserPromptSubmit hook):
 
 Requires KENNISBANK_VAULT in the environment (set in the global settings env).
 """
+import contextlib
 import importlib.util as _ilu
 import json
 import math
@@ -300,22 +301,42 @@ def _provenance_tag(path: str) -> str:
         return ""
 
 
+def _one_index_read():
+    """One index connection for the wiki and the memory block, no scan twice.
+
+    Both blocks search the same index with the same query vector. Inside
+    kb_recall.shared_index() they do it on one read-only connection, where the
+    gate check and each block used to open their own and each block scanned
+    every stored vector. Now each block scans its own layer, or, on an index
+    from before the per-layer layout, one scan serves both. What the blocks
+    return is the same with or without the shared read:
+    they still call index_is_gated, wiki_hits and memory_hits, and those still
+    run the same search.
+
+    Fail-open, for half an upgrade either way: with no kb-recall, or one from
+    before shared_index existed, the blocks run as they did, each on its own
+    connection; with a _kbindex from before SearchMemo they share the
+    connection and each runs its own statements (kb_recall._IndexRead).
+    """
+    try:
+        return kb_recall.shared_index()
+    except Exception:
+        return contextlib.nullcontext()
+
+
 def _memory_block(qvec, prompt, cfg, hits_fn=None):
     """Additief memory-blok via kb-recall. Leeg bij geen hits / fail-soft.
 
     hits_fn: optionele injectable callable met dezelfde signatuur als
     kb_recall.memory_hits (qvec, query_text, k, min_cos) -> list.
-    Standaard wordt kb-recall.py via importlib geladen. Testbaar zonder
-    Ollama door hits_fn=<stub> mee te geven (MINOR 2).
+    Default: memory_hits of the module-global kb_recall, the same module the
+    wiki block uses, so both blocks share one connection inside
+    _one_index_read(). Testable without Ollama by passing hits_fn=<stub>
+    (MINOR 2).
     """
     try:
         if hits_fn is None:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location(
-                "kb_recall", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kb-recall.py"))
-            kb = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(kb)
-            hits_fn = kb.memory_hits
+            hits_fn = kb_recall.memory_hits
         params = retrieve_params(cfg)
         hits = hits_fn(qvec, query_text=prompt, k=int(params["memory_top_n"]),
                        min_cos=params["memory_min_cos"],
@@ -333,6 +354,56 @@ def _memory_block(qvec, prompt, cfg, hits_fn=None):
         tag_txt = f" {tag}" if tag else ""
         lines.append(f"- [[{stem}]] ({h['score']:.2f}){tag_txt}: {h['snippet']}")
     return "\n".join(lines)
+
+
+#: How often a cold model is looked up while the detached warm-up loads it.
+_COLD_POLL = 0.1
+
+#: Seconds between two warm-ups started by this hook. Shorter than the default
+#: of warm_async: a model evicted right after a warm-up must be loaded again.
+#: A warm-up that is still running is never doubled.
+_REWARM_INTERVAL = 5.0
+
+
+def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
+    """The query vector, or None when it is not there within `timeout` seconds.
+
+    Ollama ties a model load to the client that asked for it and aborts the
+    load when that client hangs up. Asking a cold model with a 2 s budget
+    therefore undoes the very load the next prompt needs. So a model that is
+    known to be cold is loaded by the detached warm-up, which waits for it, and
+    this hook only looks whether it became ready. A small model that loads
+    inside the budget still answers this prompt.
+
+    Every other answer keeps the direct request: loaded, cannot tell (another
+    provider, a remote endpoint), an embedding module from before
+    is_resident, or no warm-up running.
+
+    Not covered: Ollama keeps listing a model whose process was killed. That
+    prompt still asks directly and misses; main() then starts the warm-up.
+    """
+    import time
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    end = clock() + timeout
+    try:
+        if emb.is_resident(timeout=0.1) is False:
+            if not _warm_already_running(emb):
+                emb.warm_async(min_interval=_REWARM_INTERVAL)
+            if _warm_already_running(emb):
+                while clock() + _COLD_POLL < end:
+                    sleep(_COLD_POLL)
+                    alive = _warm_already_running(emb)
+                    if emb.is_resident(timeout=0.1):
+                        break
+                    if not alive:
+                        return None
+                else:
+                    return None
+    except Exception:
+        pass
+    left = end - clock()
+    return emb.embed_query(prompt, timeout=left) if left > 0 else None
 
 
 def main() -> None:
@@ -362,14 +433,15 @@ def main() -> None:
     # niets deze prompt (fail-soft: een miss, geen breuk) en vuren een detached
     # warm zodat de VOLGENDE prompt hot is. Nooit blokkeren, nooit 2x embedden.
     timeout = _prompt_embed_timeout(cfg)
-    qvec = emb.embed_query(prompt, timeout=timeout)
+    qvec = _embed_within_budget(emb, prompt, timeout)
     if qvec is None:
         # Stil terugkeren was hier de fout: de gebruiker denkt dan dat de
         # kennisbank meekeek terwijl er niets is opgehaald. Melden dus, en
         # daarna alsnog de detached warm zodat de volgende prompt hot is.
         already = _warm_already_running(emb)
         try:
-            emb.warm_async()
+            if not already:
+                emb.warm_async(min_interval=_REWARM_INTERVAL)
         except Exception:
             pass
         try:
@@ -378,19 +450,23 @@ def main() -> None:
             pass  # fail-open blijft leidend: een melding mag nooit de prompt breken
         return
 
-    wiki_text = _wiki_block(prompt, emb, vault_root, cfg, qvec)
-    no_index = wiki_text is _NO_INDEX
-    if no_index:
-        wiki_text = ""
-
     mem_text = ""
     try:
         import _settings
         memory_on = _settings.get("memory_recall", True)
     except Exception:
         memory_on = True
-    if memory_on:
-        mem_text = _memory_block(qvec, prompt, cfg)
+
+    # Both blocks on one index connection, no scan twice (noord-ster #1).
+    # Each block keeps its own gate, notice and fail-soft behaviour: the
+    # shared read changes where the connection comes from, nothing else.
+    with _one_index_read():
+        wiki_text = _wiki_block(prompt, emb, vault_root, cfg, qvec)
+        no_index = wiki_text is _NO_INDEX
+        if no_index:
+            wiki_text = ""
+        if memory_on:
+            mem_text = _memory_block(qvec, prompt, cfg)
 
     parts = [t for t in (wiki_text, mem_text) if t]
     if not parts and no_index:

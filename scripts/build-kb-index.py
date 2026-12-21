@@ -128,6 +128,107 @@ def _collect():
     return items
 
 
+def _repair_layers(conn) -> None:
+    """Put vectors back that are not filed under the layer of their document
+    (older code wrote them into a layout 2 index without it). Reported, never
+    fatal: the run goes on either way."""
+    try:
+        moved = _kbindex.repair_vec_layers(conn)
+    except Exception as e:
+        print(f"kb-index: vectoren buiten hun laag niet teruggezet "
+              f"({type(e).__name__}: {e}); volgende run opnieuw", file=sys.stderr)
+        return
+    if moved:
+        print(f"kb-index: {moved} vector(en) stond(en) niet onder de laag van het "
+              f"document (geschreven door een oudere versie) en zijn teruggezet; "
+              f"een zoekopdracht op een laag zag ze niet", file=sys.stderr)
+
+
+def _empty_leftover_log(conn) -> None:
+    """Empty a write-ahead log that an earlier writer left behind.
+
+    A migration that could not empty its log (a reader was reading from it),
+    or a writer that was killed after its commit, leaves a log the size of
+    what it wrote. Every open of the index reads that through first, so every
+    prompt pays for it, and closing this run does not help when a reader still
+    holds the file. Only a large log is touched: an ordinary run gets no
+    checkpoint of its own.
+    """
+    try:
+        log = Path(str(_kbindex.index_path()) + "-wal")
+        if log.exists() and log.stat().st_size > _kbindex.LOG_LEFTOVER_BYTES:
+            _kbindex.empty_log(conn)
+    except Exception:
+        pass  # the next run tries again
+
+
+#: What each layout is, for the lines this run prints.
+_LAYOUT_NAMES = {2: "per laag", 3: "per laag, met een bitvector per document"}
+
+
+def _migrate_layout(conn) -> None:
+    """Bring an index that is kept to the current vector-table layout.
+
+    Layout 3 stores the vectors per layer, each with a bit vector next to it
+    (see _kbindex.SCHEMA_VERSION); an index whose dimension is no multiple of
+    8 stops at layout 2. The vectors are copied inside the index file and the
+    bits are derived from them there, so this needs no embed backend and runs
+    before the probe: an index that survives this run is migrated even when
+    the model is down. In place and in one transaction, so a prompt that
+    arrives meanwhile reads the old table until the commit and the new one
+    after it; a run that is stopped halfway changes nothing.
+
+    A failure is reported and is not fatal. The old layout stays fully usable,
+    search just reads the float vectors as it did.
+
+    An index that IS in its layout is checked for vectors that are not filed
+    under the layer of their document (_kbindex.misfiled_vectors): a search
+    for one layer cannot see those, and nothing else would put them back,
+    because the hash of such a document matches and the run skips it. Code
+    from before layout 2 does that to a layout 2 index. It cannot do it to a
+    layout 3 index: sqlite-vec refuses its insert, which names no bit vector.
+    """
+    try:
+        layout = _kbindex.vec_layout(conn)
+        wanted = _kbindex.wanted_layout(conn)
+    except Exception:
+        return
+    if not layout:
+        return
+    if layout >= wanted:
+        if layout >= 2:
+            _repair_layers(conn)
+        _empty_leftover_log(conn)
+        return
+    try:
+        total = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
+        print(f"kb-index: vectortabel van indeling {layout} naar {wanted} "
+              f"({_LAYOUT_NAMES.get(wanted, '?')}), {total} documenten; de "
+              f"bestaande index blijft bruikbaar tot dit klaar is", file=sys.stderr)
+        done = _kbindex.migrate_vec_layout(
+            conn, progress=lambda n: Progress(n, "vectoren per laag opslaan"))
+    except Exception as e:
+        print(f"kb-index: vectortabel niet omgezet ({type(e).__name__}: {e}); "
+              f"de index werkt verder in de oude indeling, volgende run opnieuw",
+              file=sys.stderr)
+        if layout >= 2:
+            # The migration would have filed these; without it they stay
+            # invisible to a search for one layer.
+            _repair_layers(conn)
+        return
+    if done:
+        per_layer = ", ".join(f"{k} {v}" for k, v in sorted(done["layers"].items()))
+        print(f"kb-index: vectortabel omgezet van indeling {done['from_layout']} "
+              f"naar {done['layout']}: {done['vectors']} vectoren ({per_layer}), "
+              f"{done['orphans']} zonder document weggelaten, "
+              f"{done['seconds']:.1f}s")
+        if not done.get("log_emptied", True):
+            print("kb-index: het logbestand (kb-index.db-wal) kon niet worden "
+                  "geleegd omdat een lezer er nog uit las; tot de volgende "
+                  "indexrun kost elke zoekopdracht daardoor extra tijd",
+                  file=sys.stderr)
+
+
 def main(rebuild: bool = False) -> None:
     eid = emb.embed_id()
     idx = _kbindex.index_path()
@@ -140,6 +241,12 @@ def main(rebuild: bool = False) -> None:
         try:
             has_meta = probe_conn.execute(
                 "SELECT name FROM sqlite_master WHERE name='meta'").fetchone()
+            # Same test as the "throw it away" branch below, inverted: an index
+            # of another model or without normalised vectors is rebuilt from
+            # scratch and gets the current layout that way.
+            if (has_meta and _kbindex.is_valid_for(probe_conn, eid)
+                    and _kbindex.meta_get(probe_conn, "unit_norm") == "1"):
+                _migrate_layout(probe_conn)
             fresh_enough = (_kbindex.is_valid_for(probe_conn, eid)
                             and _kbindex.meta_get(probe_conn, "unit_norm") == "1"
                             # A cap change alters what indexed FTS rows should

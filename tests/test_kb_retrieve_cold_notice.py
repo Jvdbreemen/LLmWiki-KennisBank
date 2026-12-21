@@ -103,5 +103,124 @@ class ColdNoticeTest(unittest.TestCase):
         self.assertFalse(self.mod._warm_already_running(Emb()))
 
 
+class ColdModelTest(unittest.TestCase):
+    """A cold model is loaded by a detached process, not by the hook's request.
+
+    Ollama ties a load to the client that asked for it and aborts the load when
+    that client hangs up. A hook that asks with a 2 s budget therefore undoes
+    the load it needs, on every prompt that finds the model cold.
+    """
+
+    def setUp(self):
+        self.mod = load_script("kb-retrieve.py")
+        self.now = 0.0
+        self.log = []
+        test = self
+
+        class Emb:
+            resident = [True]
+            warming = True   # does a started warm-up stay alive
+            started = False
+
+            def is_resident(self, timeout=0.5):
+                test.log.append("resident?")
+                seq = self.resident
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+
+            def warm_async(self, min_interval=60.0):
+                test.log.append("warm")
+                self.started = True
+                test.interval = min_interval
+
+            def warm_in_progress(self, max_age=60.0):
+                return self.started and self.warming
+
+            def embed_query(self, prompt, timeout):
+                test.log.append(("embed", round(timeout, 3)))
+                return [1.0]
+        self.emb = Emb()
+
+    def run_embed(self, timeout=2.0):
+        def sleep(s):
+            self.now += s
+        return self.mod._embed_within_budget(
+            self.emb, "a prompt", timeout, clock=lambda: self.now, sleep=sleep)
+
+    def test_a_loaded_model_is_asked_at_once_with_the_whole_budget(self):
+        self.assertEqual(self.run_embed(), [1.0])
+        self.assertEqual(self.log, ["resident?", ("embed", 2.0)])
+
+    def test_residency_unknown_keeps_the_old_path(self):
+        self.emb.resident = [None]
+        self.assertEqual(self.run_embed(), [1.0])
+        self.assertEqual(self.log, ["resident?", ("embed", 2.0)])
+
+    def test_a_cold_model_is_never_asked_by_the_hook_itself(self):
+        self.emb.resident = [False]
+        self.assertIsNone(self.run_embed())
+        self.assertEqual(self.log[:2], ["resident?", "warm"])
+        self.assertEqual([x for x in self.log if x[0] == "embed"], [])
+        self.assertLessEqual(self.now, 2.0 + 1e-9)
+
+    def test_a_model_that_loads_inside_the_budget_still_answers(self):
+        self.emb.resident = [False, False, False, True]
+        self.assertEqual(self.run_embed(), [1.0])
+        kind, left = self.log[-1]
+        self.assertEqual(kind, "embed")
+        self.assertAlmostEqual(left, 2.0 - self.now, places=3)
+        self.assertGreater(left, 0)
+
+    def test_without_a_running_warm_up_the_hook_asks_itself(self):
+        """The warm-up is rate-limited; waiting for nobody would be a sure miss."""
+        self.emb.resident = [False]
+        self.emb.warming = False
+        self.assertEqual(self.run_embed(), [1.0])
+        self.assertEqual(self.log[-1], ("embed", 2.0))
+
+    def test_a_model_lost_right_after_a_warm_up_is_loaded_again(self):
+        """The default 60 s limit would leave a model that was just evicted
+        without anyone loading it."""
+        self.emb.resident = [False]
+        self.run_embed()
+        self.assertEqual(self.interval, self.mod._REWARM_INTERVAL)
+        self.assertLess(self.interval, 60)
+
+    def test_a_warm_up_that_gave_up_is_not_waited_for(self):
+        """A model that is not installed: the child fails at once."""
+        self.emb.resident = [False]
+        alive = [False, True, True, False]
+        self.emb.warm_in_progress = lambda max_age=60.0: alive.pop(0) if len(alive) > 1 else alive[0]
+        self.assertIsNone(self.run_embed())
+        self.assertLess(self.now, 0.5)
+
+    def test_an_embedding_module_without_the_check_keeps_the_old_path(self):
+        class Old:
+            def embed_query(self, prompt, timeout):
+                return [2.0]
+        self.emb = Old()
+        self.assertEqual(self.run_embed(), [2.0])
+
+    def test_the_time_of_the_check_counts(self):
+        def slow(timeout=0.5):
+            self.now += 0.3
+            return True
+        self.emb.is_resident = slow
+        self.run_embed()
+        self.assertEqual(self.log, [("embed", 1.7)])
+
+    def test_an_exhausted_budget_asks_nothing(self):
+        def slow(timeout=0.5):
+            self.now += 2.0
+        self.emb.is_resident = slow
+        self.assertIsNone(self.run_embed())
+        self.assertEqual(self.log, [])
+
+    def test_a_failing_check_never_breaks_the_prompt(self):
+        def broken(timeout=0.5):
+            raise RuntimeError("broken")
+        self.emb.is_resident = broken
+        self.assertEqual(self.run_embed(), [1.0])
+
+
 if __name__ == "__main__":
     unittest.main()

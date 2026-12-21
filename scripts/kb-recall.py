@@ -14,6 +14,8 @@ Stdlib + sqlite-vec. Hyphen in de naam: importeer via importlib of draai als CLI
 """
 from __future__ import annotations
 
+import _thread
+import contextlib
 import importlib.util
 import os
 import re as _re
@@ -117,6 +119,134 @@ def _open_ro_checked(db_path: Path):
                 conn.enable_load_extension(False)
             except Exception:
                 pass
+
+
+class _IndexRead:
+    """One read-only open of kb-index.db.
+
+    A shared read (see shared_index) carries a _kbindex.SearchMemo, so the
+    meta stamps and the KNN rows are read once for every caller in the block.
+    A read of its own has no memo and runs every statement itself.
+
+    Half an upgrade (this file next to a _kbindex from before SearchMemo)
+    shares the connection and nothing else: no memo, and search() is then
+    called without one, as that older search() expects.
+    """
+
+    def __init__(self, shared: bool = False):
+        self.conn = _open_ro_checked(_kbindex.index_path())
+        memo = getattr(_kbindex, "SearchMemo", None) if shared else None
+        self.memo = memo(self.conn) if memo is not None else None
+
+    def meta(self, key: str) -> "str | None":
+        if self.memo is not None:
+            return self.memo.meta(key)
+        return _kbindex.meta_get(self.conn, key)
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+class _SharedRead:
+    """Holder for the one _IndexRead of a shared_index() block.
+
+    Opened by the first function in the block that needs the index, not on
+    entry: an absent or unusable index must keep failing inside the function
+    that asked for it, with the same code and message as outside a block.
+
+    ``thread`` is the thread that entered the block. A sqlite3 connection
+    belongs to the thread that opened it, so only that thread shares.
+    """
+
+    def __init__(self):
+        self.read = None
+        self.thread = _thread.get_ident()
+
+
+#: The holder of the active shared_index() block, None outside one.
+_SHARED = None
+
+
+def _shared_holder() -> "_SharedRead | None":
+    """The active block's holder, for the thread that entered the block.
+
+    Every other thread gets None and reads the index on a connection of its
+    own, as it would outside a block. So a block can make a call faster and
+    cannot make one wrong: kb-mcp serves recall from a long-lived process, and
+    a connection handed across threads would fail every query on it.
+    """
+    holder = _SHARED
+    if holder is not None and holder.thread == _thread.get_ident():
+        return holder
+    return None
+
+
+@contextlib.contextmanager
+def shared_index():
+    """One index connection for everything in the block, and no scan twice.
+
+    The prompt hook asks three things of the index for one prompt: can it
+    enforce the gate (index_is_gated), the wiki hits, the memory hits. Each
+    used to open its own read-only connection, and both searches ran the same
+    brute-force KNN over every stored vector. Inside this block they share one
+    connection, one read of the embed_id and unit_norm stamps, and the KNN
+    rows: on an index that stores its vectors per layer (layout 2 and 3) each
+    search reads its own layer only, on an older index one scan serves both::
+
+        with kb_recall.shared_index():
+            if kb_recall.index_is_gated():
+                wiki = kb_recall.wiki_hits(qvec, ...)
+            memory = kb_recall.memory_hits(qvec, ...)
+
+    Nothing else changes. The functions keep their signatures and return
+    exactly what they return outside a block (tests/test_recall_shared_index.py
+    pins that for every fusion mode), because they ARE the same functions on
+    the same search(): the block changes where the connection comes from, not
+    what is asked of it. That is also why kb-eval, which calls recall_hits per
+    layer, keeps measuring what the hook injects.
+
+    Meant for one prompt: the block holds a read-only connection until it
+    ends, and what it read once it does not read again. Nested blocks share
+    the outer connection. One block at a time shares: a second thread that
+    enters one while the first is still inside takes the slot, and the first
+    goes on with connections of its own.
+    """
+    global _SHARED
+    if _shared_holder() is not None:
+        yield
+        return
+    holder = _SHARED = _SharedRead()
+    try:
+        yield
+    finally:
+        if _SHARED is holder:
+            _SHARED = None
+        if holder.read is not None:
+            holder.read.close()
+
+
+@contextlib.contextmanager
+def _index_read():
+    """The index read for one call: the shared one inside a shared_index()
+    block, otherwise one of its own that is closed when the call is done.
+
+    Raises what _open_ro_checked raises; a failed open is not remembered, so
+    every caller in a block gets its own answer from the same check.
+    """
+    holder = _shared_holder()
+    if holder is not None:
+        if holder.read is None:
+            holder.read = _IndexRead(shared=True)
+        yield holder.read
+        return
+    read = _IndexRead()
+    try:
+        yield read
+    finally:
+        read.close()
 
 
 def _index_error(exc: Exception) -> tuple[str, str]:
@@ -337,11 +467,11 @@ def _recall_hits_impl(query_vector, query_text: str = "", k: int = 3,
                       max_tokens=0) -> tuple[list, dict | None]:
     if not query_vector:
         return [], None
-    conn = _open_ro_checked(_kbindex.index_path())
-    try:
+    with _index_read() as read:
+        conn = read.conn
         live_id = emb.embed_id()
-        if not _kbindex.is_valid_for(conn, live_id):
-            stored = _kbindex.meta_get(conn, "embed_id")
+        if read.meta("embed_id") != live_id:
+            stored = read.meta("embed_id")
             if not stored:
                 raise _kbindex.IndexUnavailable(
                     "index_stamp_missing",
@@ -351,9 +481,12 @@ def _recall_hits_impl(query_vector, query_text: str = "", k: int = 3,
                 "embed_mismatch",
                 f"index gebruikt {stored}, actueel model is {live_id}",
             )
+        # The memo travels only inside a shared_index() block; outside one the
+        # call is word for word what it was.
+        shared = {} if read.memo is None else {"memo": read.memo}
         rows = _kbindex.search(conn, query_vector=query_vector, query_text=query_text,
                                k=k, layers=tuple(layers), statuses=("current",),
-                               min_cos=min_cos, fusion=fusion)
+                               min_cos=min_cos, fusion=fusion, **shared)
         out = []
         for r in rows:
             layer = r.get("layer", "")
@@ -384,11 +517,6 @@ def _recall_hits_impl(query_vector, query_text: str = "", k: int = 3,
             except Exception:
                 pass
         return _fit_hits(out, max_tokens)
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
 
 
 def recall_hits_with_status(query_vector, query_text: str = "", k: int = 3,
@@ -465,29 +593,20 @@ def memory_hits(query_vector, query_text: str = "", k: int = 3,
 def index_status() -> dict:
     """Return the index runtime state without hiding a broken sqlite-vec setup."""
     try:
-        conn = _open_ro_checked(_kbindex.index_path())
+        with _index_read() as read:
+            live_id = emb.embed_id()
+            stored = read.meta("embed_id")
+            if not stored:
+                return {"status": "unusable", "code": "index_stamp_missing",
+                        "message": "index mist het embed_id-stempel"}
+            if stored != live_id:
+                return {"status": "unusable", "code": "embed_mismatch",
+                        "message": f"index gebruikt {stored}, actueel model is {live_id}"}
+            return {"status": "ok", "code": "", "message": "",
+                    "unit_norm": read.meta("unit_norm") == "1"}
     except Exception as exc:
         code, message = _index_error(exc)
         return {"status": "unusable", "code": code, "message": message}
-    try:
-        live_id = emb.embed_id()
-        stored = _kbindex.meta_get(conn, "embed_id")
-        if not stored:
-            return {"status": "unusable", "code": "index_stamp_missing",
-                    "message": "index mist het embed_id-stempel"}
-        if stored != live_id:
-            return {"status": "unusable", "code": "embed_mismatch",
-                    "message": f"index gebruikt {stored}, actueel model is {live_id}"}
-        return {"status": "ok", "code": "", "message": "",
-                "unit_norm": _kbindex.meta_get(conn, "unit_norm") == "1"}
-    except Exception as exc:
-        code, message = _index_error(exc)
-        return {"status": "unusable", "code": code, "message": message}
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
 
 
 def index_is_gated() -> bool:
