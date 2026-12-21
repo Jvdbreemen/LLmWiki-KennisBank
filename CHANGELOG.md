@@ -107,70 +107,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built from the frozen statements of v0.41.0 and of the layout 2 code in `tests/_legacy_index.py`;
   `tests/test_doctor_index_layout.py` (10) runs the doctor block itself.
 
-- **A search for one layer reads that layer only (index layout 2 and 3). The wiki block of the prompt hook is ranked
-  differently by it, and that is not evaluated yet.**
+- **A search for one layer reads that layer only (index layout 2 and 3), with a candidate pool per layer: the whole
+  layer for the wiki, 20 for the memory layer. Evaluated with `kb-eval` on 1553 labelled questions.**
   `_kbindex.search` with exactly one layer, on an index of layout 2 or 3, runs its KNN inside that layer's partition
-  (`... AND layer = ?`) and takes a small candidate pool from it: `_kbindex.layer_pool(k)` = `max(20, k)`, capped at
-  4096 (`LAYER_POOL_FLOOR`). The pool does not grow with k below 20, so the first three hits of a search for eight are
-  the three hits of a search for three; a pool set by hand (`pool=`, `KB_LAYER_POOL`) is never smaller than k. The
+  (`... AND layer = ?`) and takes a candidate pool from it: `_kbindex.layer_pool(k, layer)`. The default differs per
+  layer (`_kbindex.LAYER_POOLS`):
+  - **wiki: the whole layer.** The pool is 4096 (`VEC0_MAX_K`, the most one KNN may ask), and a KNN inside a partition
+    of fewer articles returns all of them. No statement is spent on sizing the layer.
+  - **memory (and every layer the table does not name): 20** (`LAYER_POOL_FLOOR`), `max(20, k)` capped at 4096.
+
+  Neither pool grows with k below 20, so the first three hits of a search for eight are the three hits of a search
+  for three, and kb-eval (5 hits) scores what the prompt hook (`retrieve_top_n`, 3) injects. A pool is never smaller
+  than k. `KB_LAYER_POOL=<n>`, a whole number above 0, sets the pool of every layer at once, so evaluation scripts that
+  set it keep working; any other value leaves each layer its own default. `pool=` on `search()` overrides both. The
   pool over the whole corpus that kept a small layer from being crowded out is not needed there, and neither is the
   document count. The lexical arm of such a search is restricted to the same layer with a join on `docs` and cut at
   the same pool; the memory layer still has no lexical arm unless `KB_MEMORY_FTS=1`. `SearchMemo` keeps KNN rows per
   layer, so the prompt hook runs one read per layer on its one connection (wiki, memory) where it ran one large scan
-  on layout 1. Where the candidates of that pool come from on layout 3 is the next entry; this one is about the pool.
-  **What stays the same:** an index of layout 1 runs the statements it always ran and returns the same rows
-  (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`). The memory block of the prompt hook (fusion
-  `cos`, no lexical arm) returns the same documents, order and scores on layout 2. On layout 3, which is what an index
-  of 2560 dimensions migrates to, a large layer takes its candidates from the bit vectors: read the next entry with
-  this one. A search over several layers or
-  over all of them (`kb-mcp`, `kb-presearch`, `kb-ask`) runs the old statement on every layout and returns the old
-  result, except between documents at exactly the same distance: sqlite-vec returns duplicate vectors in another
-  order from a partitioned table, so two duplicates can swap places and at the cut one can take the other's place.
-  **What changes (the wiki block, fusion `minmax`; also `rrf`):** the score of a single-layer search is relative to
-  that layer's pool of 20 instead of to as many as 4096 candidates of every layer.
-  - The vector arm spans the nearest to the 20th nearest article. An article outside those 20 gets no vector credit
-    and no cosine.
-  - Only the 20 best keyword matches of the layer count as keyword hits and pass the relevance floor on their words,
-    where up to 4096 matches of every layer did.
-  - Among those 20 one lexical rank is worth 0.3/19, where it could be worth as little as 0.3/4095.
+  on layout 1. Where the memory candidates come from on layout 3 is the next entry.
+  **Why the pools differ: measured, not chosen.** `kb-eval.py` (k=5) and a re-run at the hook's depth (k=3) on a copy
+  of a real vault (619 wiki and 12,210 memory documents, 2560 dimensions), with cached query vectors, against the
+  v0.41.0 scripts. v0.41.0 ran on the index at layout 1, the per-layer runs on a copy of it migrated to layout 2
+  (every vector, document and FTS body checked identical); on layout 3 the wiki layer of that index is scanned as
+  well (it is below 2000 documents, next entry):
+  - memory, pool 20: the same five hits as v0.41.0 for 1224 of 1224 questions (hit@1 264, hit@3 611, hit@5 831 at
+    k=5; hit@1 326, hit@3 751 at k=3, both runs equal to v0.41.0). A pool of 4096 gave the same lists, cost a median
+    91 ms more per search (100 questions, interleaved; noise between two runs of the same pool 17 ms), and would take
+    the memory layer off the bit shortlist, which serves a pool of 20 only.
+  - wiki, pool 20: hit@1 324 of 329 against 327 for v0.41.0 (4 lost, 1 gained, at k=5 and at k=3), hit@3 328 for
+    both. At k=3, 51 of the injected articles had been found by the keyword arm alone, outside the 20 nearest, and were
+    shown without a cosine; their true cosine was 0.154 to 0.496, so all 51 below the hook's relevance floor of 0.50.
+  - wiki, the whole layer: hit@1 328 (1 gained, none lost), hit@3 328, no article without a cosine, a median 12 ms
+    more per search than the pool of 20 (100 questions; noise 5 ms).
 
-  So keywords can weigh more in the order of the hits, and they can also lose: an article that is the only keyword
-  match and the 25th nearest of its layer had its vector credit plus the lexical weight and has the lexical weight
-  alone now. In a probe with exactly that article v0.41.0 ranks it first (score 0.847, cosine 0.80) and layout 2
-  leaves it out of the top 3; `pool=4096` brings it back at 0.831. On synthetic data (random vectors, random words)
-  the top 3 of the wiki block had another document set than v0.41.0 in 99 of 100 queries on 300 wiki and 1500 memory
-  documents, and in the probes of two reviewers in 19 of 24, 71 of 120, 13 of 20 and 30 of 30; the memory block
-  differed in none. That measures the size of the change, not its quality. No pool gives the v0.41.0 ranking back:
-  with the whole layer as the pool one reviewer saw 117 of 120. No weight or threshold was changed.
+  **The wiki ranking still differs from v0.41.0, also with the whole layer as its pool.** The `minmax` fusion of the
+  wiki block scales the vector arm between the best and the worst candidate and ranks the keyword arm within the
+  candidates, and both now run over the articles only, where v0.41.0 ran them over up to 4096 candidates of every
+  layer: the best article tops its own scale. The top 3 had another set of articles than v0.41.0 for 78 of 329
+  questions at k=3 (87 at k=5), and the top article another one for 1; with the pool of 20 that was 146 and 5. No
+  weight or threshold was changed.
+  **What stays the same:** an index of layout 1 runs the statements it always ran and returns the same rows
+  (reference: the frozen v0.41.0 search in `tests/_legacy_index.py`); `KB_LAYER_POOL` and `pool=` do not reach it. The
+  memory block of the prompt hook (fusion `cos`, no lexical arm) returns the same documents, order and scores on layout
+  2. A search over several layers or over all of them (`kb-mcp`, `kb-presearch`, `kb-ask`) runs the old statement on
+  every layout and returns the old result, except between documents at exactly the same distance: sqlite-vec returns
+  duplicate vectors in another order from a partitioned table, so two duplicates can swap places and at the cut one
+  can take the other's place.
   **It switches on by itself:** the first index run after the upgrade migrates the index, and from the next prompt on
-  the wiki block is ranked this way. Run `kb-eval.py` on the wiki and the memory layer before this is released or
-  deployed; `KB_LAYER_POOL=<n>` (or `pool=` on `search()`) sets the pool for such a measurement. kb-eval asks 5 hits
-  and the hook `retrieve_top_n` (3 by default): every k up to 20 gets the pool of 20, so the eval scores what the hook
-  injects. Above 20 hits the pool is k and the scale moves with it (`scripts/dev/rerank-eval.py --depth` above 20
-  measures another scoring than the hook).
-  **Non-default modes that are not what they were on layout 2:** fusion `cos` with a lexical arm (`KB_WIKI_FUSION=cos`,
-  or `KB_MEMORY_FTS=1` with `cos`) scores a keyword hit outside the vector pool at the lowest cosine in the pool,
-  which in a pool of 20 is a high number that says nothing about the hit: use `cos` without a lexical arm.
-  `KB_MEMORY_FTS=1` turns on the per-layer lexical arm, not the arm TASK-128 measured: repeat that measurement on an
-  index of layout 1.
+  both blocks are searched this way. Above 20 hits the memory pool is k and the scale moves with it
+  (`scripts/dev/rerank-eval.py --depth` above 20 measures another scoring than the hook).
+  **Non-default modes:** fusion `cos` with a lexical arm (`KB_MEMORY_FTS=1` with `cos`, or `KB_WIKI_FUSION=cos` with a
+  `KB_LAYER_POOL` below the wiki layer) scores a keyword hit outside the vector pool at the lowest cosine in the pool,
+  which in a pool of 20 is a high number that says nothing about the hit: use `cos` without a lexical arm there. In the
+  wiki layer's own pool every keyword hit is a vector candidate and scores its own cosine. `KB_MEMORY_FTS=1` turns on
+  the per-layer lexical arm, not the arm TASK-128 measured: repeat that measurement on an index of layout 1.
   `_experience.experience_hits` passes `pool=4096` and so keeps the pool it had: a projection mixes statuses in one
   layer, and the status filter runs after the search. Any other caller whose layer mixes statuses must do the same.
   Measured per prompt (wiki search plus memory search, fresh connection, vec0 loaded) on a synthetic index of 619 wiki
-  and 12,210 memory vectors of 2560 dimensions, 30 queries, interleaved, while a firmware build was running: v0.41.0
-  932 ms median (repeat: 927), one shared scan on layout 1 514 ms, per layer on layout 2 382 ms. An independent
-  review run on an index of its own of the same shape: 1009, 603 and 417 ms. The wiki scan is about 30 ms; the memory
-  scan is 323 ms of the 382, because the memory layer is 95% of the vectors. Random vectors say nothing about result
-  quality. Not measured on a real vault.
-  Tests: `tests/test_layer_search.py` (36); `tests/test_recall_shared_index.py` runs every class on every layout;
-  `tests/test_experience_recall.py` (+1).
+  and 12,210 memory vectors of 2560 dimensions, 30 queries, interleaved, while a firmware build was running, with a
+  pool of 20 for both layers: v0.41.0 932 ms median (repeat: 927), one shared scan on layout 1 514 ms, per layer on
+  layout 2 382 ms. An independent review run on an index of its own of the same shape: 1009, 603 and 417 ms. The wiki
+  scan was about 30 ms of that; the memory scan 323 ms of the 382, because the memory layer is 95% of the vectors.
+  Tests: `tests/test_layer_search.py` (44, `PoolPerLayerTest` for the pool per layer and `KB_LAYER_POOL`);
+  `tests/test_recall_shared_index.py` runs every class on every layout and checks the pool each layer is asked for in
+  the hook; `tests/test_experience_recall.py` (+1).
 
-- **On index layout 3 a search for one large layer takes its candidates from the bit vectors.**
+- **On index layout 3 a search for one large layer with a pool of 20 (the memory layer) takes its candidates from
+  the bit vectors.**
   `_kbindex.search` with exactly one layer no longer reads every float vector of that layer when the layer is large.
   It runs two statements (`_kbindex._knn_shortlist`): the 200 documents of the layer nearest by bits (Hamming distance
   over `embedding_bit`, the query quantised in SQL), then the exact distance of those 200 from their float vectors.
-  The nearest 20 of them, the pool of the entry above, go on as before: lexical arm, fusion, relevance floor on the
-  cosine, status filter. No weight or threshold was changed. `SearchMemo` keeps the rows per layer and shortlist size,
-  and the size of every layer it was asked about. `_kbindex.LAYER_SHORTLIST` is 200.
+  The nearest 20 of them, the memory pool of the entry above, go on as before: lexical arm, fusion, relevance floor
+  on the cosine, status filter. No weight or threshold was changed. `SearchMemo` keeps the rows per layer and
+  shortlist size, and the size of every layer it was asked about. `_kbindex.LAYER_SHORTLIST` is 200.
   **Only in the setting it was measured in.** `search()` takes the shortlist when all three of the following hold.
   When one does not, it scans the floats of the layer, as on layout 2, and the result is that of the scan.
   - **The vectors have 2560 dimensions or more** (`SHORTLIST_MIN_DIM`). How well the bits follow the order of the
@@ -192,9 +201,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The shortlist is at least ten times the pool** (`SHORTLIST_PER_POOL`), as 200 is to the pool of 20. A larger
     pool reaches farther down the order of the bits than the shortlist goes: on the real index, 102 questions on the
     memory layer, the shortlist of 200 held the whole exact pool of 20 for 96 questions, of 50 for 61, of 100 for 10
-    and of 200 for none. So more than 20 hits from one layer, `KB_LAYER_POOL` above 20 and the `pool=4096` that
-    `_experience.experience_hits` passes all scan the floats, and so do `scripts/dev/rerank-ceiling.py` and
-    `rank-factors.py`, which ask the memory layer for 50 hits.
+    and of 200 for none. So the wiki layer, whose pool is the whole layer (the entry above), more than 20 hits from one
+    layer, `KB_LAYER_POOL` above 20 and the `pool=4096` that `_experience.experience_hits` passes all scan the floats,
+    and so do `scripts/dev/rerank-ceiling.py` and `rank-factors.py`, which ask the memory layer for 50 hits. A wiki
+    search scans the floats of its layer however large the layer grows.
 
   **`KB_LAYER_SHORTLIST=0` turns the shortlist off:** every search for one layer then scans the floats of its layer.
   A positive number sets another size, up to 4096, and with it the largest pool it serves: a tenth of it, so 400
@@ -222,8 +232,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   What a differing pool does. The memory block of the prompt hook (fusion `cos`, three hits, no lexical arm) depends
   on the three nearest only. A layer searched with fusion `minmax` scales its scores between the best and the worst
   of the pool, so a pool whose last member differs shifts every score of that query a little, and its lexical arm can
-  then order the hits differently; that applies to a wiki layer of more than 2000 documents, which no measurement
-  here covers. No `kb-eval.py` run was done on this: it needs the embed backend.
+  then order the hits differently. The wiki layer, the one searched with `minmax`, never takes the shortlist (its pool
+  is the whole layer), so this applies only to a layer searched with `minmax` and a pool of 20, which the prompt hook
+  does not do by default. The `kb-eval.py` runs of the entry above were done on layout 2, not through the bits; the
+  replay above is what covers the bits.
   **Measured:** one search for one layer in a fresh process, the connection opened and vec0 loaded before the clock
   starts, 10 stored vectors as queries, the configurations interleaved, a firmware build running, so indicative only.
   Memory layer: 314 ms median (279-335) on layout 2, 68 ms (57-89) on layout 3 through the bits. A shortlist of 400
@@ -232,9 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size condition was added. A later run with the three conditions in place, on a busier machine: memory layer 94 ms
   (72-106) against 379 ms (346-427) with `KB_LAYER_SHORTLIST=0`; wiki layer 28 ms (23-44) against 27 ms (25-30), the
   same statement both times.
-  Tests: `tests/test_bit_shortlist.py` (43): a fixture built against the shortlist (the nearest neighbour outside a
+  Tests: `tests/test_bit_shortlist.py` (45): a fixture built against the shortlist (the nearest neighbour outside a
   shortlist that is too small, and found by one that is large enough), every condition on both sides of its
-  boundary, and a 2560-dimensional index of 2050 and 60 documents that is searched with the constants as shipped.
+  boundary, and a 2560-dimensional index of 2050 and 60 documents that is searched with the constants as shipped: the
+  wiki layer is scanned for its pool of 4096 and the memory layer takes its pool of 20 through the bits.
   `tests/test_recall_shared_index.py` counts, per layout, the connections and the scans of one prompt, with the
   conditions lifted and as shipped. `tests/test_kb_recall.py`, `test_experience_recall.py` and
   `test_index_neighbours.py` build their index at 8 dimensions, so that the consumers run on a layout 3 table.
