@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Half an upgrade fails open both ways: a hook next to a `kb-recall.py` from before `shared_index` runs the blocks on
   connections of their own, and a `kb-recall.py` next to a `_kbindex.py` from before `SearchMemo` shares the
   connection without a memo.
-  Tests: `tests/test_recall_shared_index.py` (112, every class on layouts 1, 2 and 3): equal hits (order, score, cos,
+  Tests: `tests/test_recall_shared_index.py` (115, every class on layouts 1, 2 and 3): equal hits (order, score, cos,
   fts) for rrf, cos and minmax, with and without query text and with `KB_MEMORY_FTS=1`; 1 connection per hook call
   where the old code measured 3 in the same test; `memory_recall` off runs no memory search; a missing index, an index
   of another embed model and an ungated index behave as before; another thread never gets the shared connection; both
@@ -204,7 +204,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and of 200 for none. So the wiki layer, whose pool is the whole layer (the entry above), more than 20 hits from one
     layer, `KB_LAYER_POOL` above 20 and the `pool=4096` that `_experience.experience_hits` passes all scan the floats,
     and so do `scripts/dev/rerank-ceiling.py` and `rank-factors.py`, which ask the memory layer for 50 hits. A wiki
-    search scans the floats of its layer however large the layer grows.
+    search with its default pool scans the floats of its layer however large the layer grows.
 
   **`KB_LAYER_SHORTLIST=0` turns the shortlist off:** every search for one layer then scans the floats of its layer.
   A positive number sets another size, up to 4096, and with it the largest pool it serves: a tenth of it, so 400
