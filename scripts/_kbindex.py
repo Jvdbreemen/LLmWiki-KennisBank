@@ -848,6 +848,20 @@ LAYER_SHORTLIST = 200
 #: (layout 3) and does not use them.
 SHORTLIST_MIN_DIM = 2560
 
+#: How many times the pool the shortlist must be. The 200 was measured for the
+#: pool of 20 (LAYER_POOL_FLOOR), ten for one, and a larger pool reaches
+#: farther down the order of the bits than the shortlist goes. On the real
+#: index, 102 questions on the memory layer, the shortlist of 200 held the
+#: whole exact pool of 20 for 96 questions, of 50 for 61, of 100 for 10 and
+#: of 200 for none (on average 74% of it). So a pool is served from the
+#: shortlist only when the shortlist is at least this many times as large;
+#: any other pool is read by scanning the floats of the layer. That covers
+#: ``KB_LAYER_POOL`` above 20, a k above 20 (scripts/dev/rerank-ceiling.py
+#: and rank-factors.py ask the memory layer for 50 hits), ``pool=`` on
+#: search() and a ``KB_LAYER_SHORTLIST`` below 200. To serve a larger pool
+#: from the bits, set the shortlist to ten times that pool.
+SHORTLIST_PER_POOL = 10
+
 
 def layer_shortlist() -> int:
     """The shortlist size in force: LAYER_SHORTLIST, or ``KB_LAYER_SHORTLIST``
@@ -914,9 +928,10 @@ def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
     more places than those of ``shortlist`` other documents of the layer is
     not found, and the pool is filled with the next ones. With the pool at 20
     and the shortlist at 200 that takes a document among the 20 nearest by
-    distance that is not among the 200 nearest by bits. The caller must not
-    ask for a pool larger than the shortlist: search() falls back to _knn
-    then.
+    distance that is not among the 200 nearest by bits. The larger the pool
+    is next to the shortlist, the more often that happens, so search() calls
+    this only with a shortlist of at least SHORTLIST_PER_POOL times the pool
+    and reads any other pool with _knn.
     """
     ids = [row[0] for row in conn.execute(
         "SELECT doc_id FROM vec_docs WHERE embedding_bit MATCH vec_quantize_binary(?) "
@@ -1047,7 +1062,9 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         distance is then read, and the nearest of those fill the pool (see
         _knn_shortlist, and the limit described there). The hits are those of
         the float scan whenever the pool's true candidates are among those
-        200. A pool larger than the shortlist is never cut down to it: the
+        200. Only a pool of at most a tenth of the shortlist is read that
+        way (SHORTLIST_PER_POOL: 200 for the pool of 20). A larger pool is
+        never filled from a shortlist that was not measured for it: the
         search then scans the floats of the layer, as on layout 2, and so it
         does with ``KB_LAYER_SHORTLIST=0`` and for a pool that holds two
         documents at exactly the same distance. The bits are used only in
@@ -1110,14 +1127,14 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         # Never below k: a smaller pool would return fewer hits than asked.
         limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
-    # The bits only where they can fill the whole pool: one layer, a table
-    # that has them, vectors of the dimension the shortlist was measured at
-    # (4 bytes per dimension in the blob), and a pool no larger than the
-    # shortlist.
+    # The bits only where they were measured to fill the pool: one layer, a
+    # table that has them, vectors of at least the measured dimension (4
+    # bytes per dimension in the blob), and a shortlist of at least
+    # SHORTLIST_PER_POOL times the pool.
     shortlist = 0
     if layer is not None and layout >= 3 and len(blob) // 4 >= SHORTLIST_MIN_DIM:
         shortlist = layer_shortlist()
-    if limit > shortlist:
+    if limit * SHORTLIST_PER_POOL > shortlist:
         shortlist = 0
     if memo is not None:
         vec_rows = memo.knn(blob, limit, layer, shortlist)

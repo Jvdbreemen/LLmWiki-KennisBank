@@ -20,9 +20,11 @@ What these tests pin:
     places than those of a shortlist's worth of other documents is NOT found.
     A fixture built for that shows it, and shows it found by a shortlist that
     is large enough;
-  - a pool larger than the shortlist is never served from it: the search falls
-    back to the exact scan of the layer (``KB_LAYER_POOL=4096``, ``pool=``, a
-    k above the shortlist);
+  - a pool is served from the shortlist only when the shortlist is at least
+    ten times as large (``SHORTLIST_PER_POOL``: 200 for the pool of 20, as
+    measured). For any larger pool the search falls back to the exact scan of
+    the layer (``KB_LAYER_POOL=50`` or 4096, ``pool=``, a k above 20): a pool
+    is never silently filled with what a too-small shortlist happens to hold;
   - ``KB_LAYER_SHORTLIST=0`` turns the shortlist off, a positive number sets
     its size, anything else is ignored;
   - nothing changes for a search over several layers or over all of them, nor
@@ -370,13 +372,19 @@ class ShortlistLimitTest(EnvCase):
         return _kbindex.search(self.conn, query_vector=self.QUERY, k=3,
                                layers=("memory",), fusion="cos", **kwargs)
 
+    def _nearest(self) -> list:
+        """The one nearest document, from a pool of one: the smallest pool,
+        so that a shortlist of ten times that is still too small here."""
+        return _kbindex.search(self.conn, query_vector=self.QUERY, k=1, pool=1,
+                               layers=("memory",), fusion="cos")
+
     def test_the_fixture_is_adversarial(self):
         rows = _ranked(self.docs, self.QUERY, "memory")
         self.assertEqual(rows[0][2], "memory/target.md")
         self.assertGreater(rows[0][0], 0.999)
         self.assertEqual(rows[0][1], 7, "seven of the target's eight bits differ")
         self.assertTrue(all(hamming == 0 and cos < 0.8 for cos, hamming, _p in rows[1:]))
-        self.assertEqual(_shortlist_needed(self.docs, self.QUERY, "memory", 3), 21)
+        self.assertEqual(_shortlist_needed(self.docs, self.QUERY, "memory", 1), 21)
 
     def test_the_exact_search_finds_the_target(self):
         with self.env(KB_LAYER_SHORTLIST=0):
@@ -385,28 +393,30 @@ class ShortlistLimitTest(EnvCase):
         self.assertGreater(hits[0]["cos"], 0.999)
 
     def test_a_shortlist_that_is_too_small_misses_the_nearest_neighbour(self):
-        """The limit. 8 candidates by bits, 20 documents ahead of the target:
-        it is not among them, and no exact distance is read for it."""
-        with self.env(KB_LAYER_SHORTLIST=8):
+        """The limit. 10 candidates by bits, 20 documents ahead of the target:
+        it is not among them, and no exact distance is read for it. Ten times
+        the pool is the margin the search asks for, and here it is not
+        enough."""
+        with self.env(KB_LAYER_SHORTLIST=10):
             trace = self.trace(self.conn)
-            hits = self._memory(pool=3)
+            hits = self._nearest()
         self.assertEqual(trace.scans(), (0, 1, 1), "the shortlist did not run")
-        self.assertEqual(len(hits), 3)
-        self.assertNotIn("memory/target.md", [h["path"] for h in hits])
-        # What it does return is ranked on exact cosines, not on bits.
+        self.assertEqual(len(hits), 1)
+        self.assertNotEqual(hits[0]["path"], "memory/target.md")
+        # What it does return is the nearest of the shortlisted ten by exact
+        # cosine, not the first by bits.
         exact = {path: cos for cos, _h, path in _ranked(self.docs, self.QUERY, "memory")}
-        for hit in hits:
-            self.assertAlmostEqual(hit["cos"], exact[hit["path"]], places=5)
-        self.assertEqual(hits, sorted(hits, key=lambda h: -h["cos"]))
+        self.assertAlmostEqual(hits[0]["cos"], exact[hits[0]["path"]], places=5)
+        self.assertLess(hits[0]["cos"], 0.8)
 
     def test_a_shortlist_that_holds_the_layer_finds_it(self):
         with self.env(KB_LAYER_SHORTLIST=0):
-            exact = self._memory(pool=3)
+            exact = self._nearest()
         for size in (21, 32, 200):
             with self.subTest(shortlist=size):
                 with self.env(KB_LAYER_SHORTLIST=size):
                     trace = self.trace(self.conn)
-                    hits = self._memory(pool=3)
+                    hits = self._nearest()
                 self.assertEqual(trace.scans(), (0, 1, 1))
                 self.assertEqual(hits, exact)
                 self.assertEqual(hits[0]["path"], "memory/target.md")
@@ -430,6 +440,10 @@ class MeasuredSettingTest(IndexCase):
 
     def test_the_constants(self):
         self.assertEqual(_kbindex.SHORTLIST_MIN_DIM, 2560)
+        self.assertEqual(_kbindex.SHORTLIST_PER_POOL, 10)
+        self.assertEqual(_kbindex.LAYER_SHORTLIST,
+                         _kbindex.SHORTLIST_PER_POOL * _kbindex.LAYER_POOL_FLOOR,
+                         "the default shortlist serves exactly the default pool")
 
     def test_below_the_measured_dimension_the_floats_are_scanned(self):
         """The fixture has 64 dimensions and a layout 3 table: the bits are
@@ -471,7 +485,7 @@ class MeasuredSettingTest(IndexCase):
 
 
 class FallbackTest(IndexCase):
-    """A pool the shortlist cannot fill is never cut down to it."""
+    """A pool the shortlist was not measured for is never served from it."""
 
     def _scans(self, conn=None, **kwargs) -> tuple:
         conn = self.v3 if conn is None else conn
@@ -497,10 +511,13 @@ class FallbackTest(IndexCase):
             self.assertEqual(hits, _kbindex.search(
                 self.v2, query_vector=self.queries[0], **case))
 
-    def test_a_pool_argument_above_the_shortlist_scans_the_floats(self):
-        """_experience.experience_hits passes pool=4096 for this reason: its
-        pool has to cover the layer."""
-        for pool in (201, 4096):
+    def test_a_pool_argument_above_a_tenth_of_the_shortlist_scans_the_floats(self):
+        """_experience.experience_hits passes pool=4096 because its pool has
+        to cover the layer; scripts/dev/rerank-ceiling.py and rank-factors.py
+        ask for 50. On a real index the shortlist of 200 returned the exact
+        pool of 50 for 61 of 102 questions and the exact pool of 200 for
+        none, so none of these is served from it."""
+        for pool in (21, 50, 200, 201, 4096):
             with self.subTest(pool=pool):
                 case = dict(layers=("memory",), k=5, fusion="cos", pool=pool, statuses=None)
                 scans, hits = self._scans(**case)
@@ -521,15 +538,40 @@ class FallbackTest(IndexCase):
         self.assertEqual(hits, _kbindex.search(
             self.v2, query_vector=self.queries[0], layers=("wiki",), k=3, fusion="minmax"))
 
-    def test_a_pool_equal_to_the_shortlist_is_served_from_it(self):
-        for env, kwargs in (({"KB_LAYER_SHORTLIST": 20}, {}),
-                            ({}, {"pool": 200}),
-                            ({"KB_LAYER_SHORTLIST": 64}, {"pool": 64})):
+    def test_a_pool_from_the_environment_above_a_tenth_of_the_shortlist(self):
+        case = dict(layers=("memory",), k=5, fusion="cos", statuses=None)
+        for pool in (21, 50, 200):
+            with self.subTest(pool=pool):
+                with self.env(KB_LAYER_POOL=pool):
+                    scans, hits = self._scans(**case)
+                    self.assertEqual(scans, (1, 0, 0))
+                    self.assertEqual(hits, _kbindex.search(
+                        self.v2, query_vector=self.queries[0], **case))
+
+    def test_more_hits_than_the_default_pool_scan_the_floats(self):
+        """k above 20 makes the pool k, and the shortlist of 200 is no longer
+        ten times that."""
+        scans, hits = self._scans(layers=("memory",), k=21, fusion="cos", statuses=None)
+        self.assertEqual(scans, (1, 0, 0))
+        self.assertEqual(len(hits), 21)
+
+    def test_the_shortlist_serves_a_pool_of_a_tenth_of_its_size_and_no_larger(self):
+        for env, kwargs, expected in (
+                ({}, {}, (0, 1, 1)),                               # 200 for 20
+                ({}, {"pool": 20}, (0, 1, 1)),
+                ({}, {"pool": 21}, (1, 0, 0)),
+                ({"KB_LAYER_SHORTLIST": 199}, {}, (1, 0, 0)),      # 199 for 20
+                ({"KB_LAYER_SHORTLIST": 64}, {"pool": 6}, (0, 1, 1)),
+                ({"KB_LAYER_SHORTLIST": 64}, {"pool": 7}, (1, 0, 0)),
+                ({"KB_LAYER_SHORTLIST": 500, "KB_LAYER_POOL": 50}, {}, (0, 1, 1)),
+                ({"KB_LAYER_SHORTLIST": 499, "KB_LAYER_POOL": 50}, {}, (1, 0, 0)),
+                ({"KB_LAYER_SHORTLIST": 4096}, {"pool": 409}, (0, 1, 1)),
+                ({"KB_LAYER_SHORTLIST": 4096}, {"pool": 410}, (1, 0, 0))):
             with self.subTest(env=env, **kwargs):
                 with self.env(**env):
                     scans, _hits = self._scans(layers=("memory",), k=3, fusion="cos",
                                                **kwargs)
-                self.assertEqual(scans, (0, 1, 1))
+                self.assertEqual(scans, expected)
 
 
 class SwitchTest(IndexCase):
@@ -693,10 +735,12 @@ class TieOrderTest(EnvCase):
         _kbindex.search(self.conn, query_vector=self.near, layers=("wiki",), k=20,
                         fusion="cos", pool=20)
         self.assertEqual(trace.scans(), (0, 1, 1))
-        # 21 takes one of the four copies: a tie at the cut.
+        # 21 takes one of the four copies: a tie at the cut. (A pool of 21
+        # is served from a shortlist of 210, not from the default 200.)
         trace = self.trace(self.conn)
-        got = _kbindex.search(self.conn, query_vector=self.near, layers=("wiki",), k=21,
-                              fusion="cos", pool=21)
+        with self.env(KB_LAYER_SHORTLIST=210):
+            got = _kbindex.search(self.conn, query_vector=self.near, layers=("wiki",),
+                                  k=21, fusion="cos", pool=21)
         self.assertEqual(trace.scans(), (1, 1, 1))
         with self.env(KB_LAYER_SHORTLIST=0):
             self.assertEqual(got, _kbindex.search(
@@ -733,7 +777,7 @@ class MemoTest(IndexCase):
         _kbindex.search(self.v3, memo=memo, **case)
         self.assertEqual(trace.scans(), (0, 1, 1))
         trace.clear()
-        with self.env(KB_LAYER_SHORTLIST=64):
+        with self.env(KB_LAYER_SHORTLIST=400):
             _kbindex.search(self.v3, memo=memo, **case)
         self.assertEqual(trace.scans(), (0, 1, 1), "another shortlist: asked again")
         trace.clear()
@@ -741,7 +785,7 @@ class MemoTest(IndexCase):
             _kbindex.search(self.v3, memo=memo, **case)
         self.assertEqual(trace.scans(), (1, 0, 0), "off: the float scan, not memo rows")
         trace.clear()
-        _kbindex.search(self.v3, memo=memo, pool=30, **case)
+        _kbindex.search(self.v3, memo=memo, pool=10, **case)
         self.assertEqual(trace.scans(), (0, 1, 1), "another pool: asked again")
 
 
