@@ -36,10 +36,12 @@ because layout 3 needs a multiple of 8; the last four are zero, so every
 cosine is that of the first four.
 
 The bit vectors are used only in the setting they were measured in (2560
-dimensions, see ``_kbindex.SHORTLIST_MIN_DIM``). The ``...BitLayoutTest``
-classes lift that condition to show the mechanism on this small fixture, and
-each has a test with the constants as shipped: an index of 8 dimensions is
-then searched by scanning the floats, as on layout 2.
+dimensions and a layer of more than 2000 vectors, see
+``_kbindex.SHORTLIST_MIN_DIM`` and ``SHORTLIST_MIN_LAYER``). The
+``...BitLayoutTest`` classes lift those conditions to show the mechanism on
+this small fixture, and each has a test with the constants as shipped: an
+index of 8 dimensions and a dozen documents is then searched by scanning the
+floats, as on layout 2.
 """
 from __future__ import annotations
 
@@ -807,9 +809,10 @@ class _OldLayout:
 
 
 #: The conditions of the measured setting as shipped, and lifted for a
-#: fixture of 8 dimensions.
-SHIPPED = {"SHORTLIST_MIN_DIM": _kbindex.SHORTLIST_MIN_DIM}
-LIFTED = {"SHORTLIST_MIN_DIM": DIM}
+#: fixture of 8 dimensions and a few documents a layer.
+SHIPPED = {"SHORTLIST_MIN_DIM": _kbindex.SHORTLIST_MIN_DIM,
+           "SHORTLIST_MIN_LAYER": _kbindex.SHORTLIST_MIN_LAYER}
+LIFTED = {"SHORTLIST_MIN_DIM": DIM, "SHORTLIST_MIN_LAYER": 0}
 
 
 class _BitLayout:
@@ -869,7 +872,7 @@ class HookSingleScanOldLayoutTest(_OldLayout, HookSingleScanTest):
 
 class SearchMemoBitLayoutTest(_BitLayout, SearchMemoTest):
 
-    def test_as_shipped_an_index_of_8_dimensions_is_scanned(self):
+    def test_as_shipped_this_small_index_is_scanned(self):
         lifted = self._pair(memo=_kbindex.SearchMemo(self.conn))
         self.assertEqual(self._scans(), (0, 2, 2))
         self.statements.clear()
@@ -905,7 +908,7 @@ class SharedIndexBitLayoutTest(_BitLayoutVault, SharedIndexTest):
             self._shared_hits(PROMPT, "minmax")
         self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
-    def test_as_shipped_an_index_of_8_dimensions_is_scanned(self):
+    def test_as_shipped_this_small_index_is_scanned(self):
         self.untie()
         lifted = self._shared_hits(PROMPT, "minmax")
         spy = IndexSpy()
@@ -939,7 +942,7 @@ class HookSingleScanBitLayoutTest(_BitLayoutVault, HookSingleScanTest):
         self.assertEqual(ctx, expected)
         self.assertEqual((spy.opens, spy.scans), (1, (2, 0, 0)))
 
-    def test_hook_as_shipped_scans_the_floats_of_an_index_of_8_dimensions(self):
+    def test_hook_as_shipped_scans_the_floats_of_this_small_index(self):
         self.untie()
         with self._env():
             lifted = self._context(self._run_hook())

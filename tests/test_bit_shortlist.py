@@ -30,13 +30,16 @@ What these tests pin:
   - nothing changes for a search over several layers or over all of them, nor
     on an index of layout 1 or 2, also at a dimension that could carry bits;
   - the shortlist is used only in the setting it was measured in. Below
-    2560 dimensions (``SHORTLIST_MIN_DIM``) a search scans the floats of its
-    layer, as on layout 2.
+    2560 dimensions (``SHORTLIST_MIN_DIM``), and on a layer with room for no
+    more than 2000 vectors (``SHORTLIST_MIN_LAYER``), a search scans the
+    floats of its layer, as on layout 2: there the scan is as fast or faster,
+    and exact.
 
-Real sqlite-vec, fake low-dimensional vectors, no embedding model. The
-fixtures are far smaller than the measured setting, so the tests of the
-mechanism lift its conditions (``EnvCase.SETTING``); ``MeasuredSettingTest``
-runs with the constants as they are shipped.
+Real sqlite-vec, fake vectors, no embedding model. The fixtures are far
+smaller than the measured setting, so the tests of the mechanism lift its
+conditions (``EnvCase.SETTING``); ``MeasuredSettingTest`` runs with the
+constants as they are shipped, and ``RealShapeTest`` on an index of the real
+shape (2560 dimensions, a layer of more than 2000 documents).
 """
 from __future__ import annotations
 
@@ -66,6 +69,7 @@ FLOAT_KNN_SQL = "FROM vec_docs WHERE embedding MATCH"
 BIT_KNN_SQL = "FROM vec_docs WHERE embedding_bit MATCH"
 RESCORE_SQL = "vec_distance_L2(embedding"
 LAYER_SQL = "AND layer ="
+SIZE_SQL = "FROM vec_docs_chunks"
 ENV_KEYS = ("KB_LAYER_SHORTLIST", "KB_LAYER_POOL", "KB_MEMORY_FTS")
 
 
@@ -164,8 +168,9 @@ class EnvCase(unittest.TestCase):
     """No knob of the caller's environment reaches a test."""
 
     #: The conditions of the measured setting, lifted so that a fixture of 64
-    #: dimensions shows the mechanism. {} = the constants as shipped.
-    SETTING = {"SHORTLIST_MIN_DIM": 8}
+    #: dimensions and 40 to 160 documents a layer shows the mechanism.
+    #: {} = the constants as shipped.
+    SETTING = {"SHORTLIST_MIN_DIM": 8, "SHORTLIST_MIN_LAYER": 0}
 
     def setUp(self):
         patcher = patch.dict(os.environ)
@@ -304,10 +309,12 @@ class ShortlistExactTest(IndexCase):
         self.assertGreater(seen, 0, "vacuous: no superseded document was in a pool")
 
     def test_a_layer_without_documents(self):
+        """No vector, so no layer large enough for a shortlist: the scan of
+        nothing."""
         trace = self.trace(self.v3)
         self.assertEqual(
             _kbindex.search(self.v3, query_vector=self.queries[0], layers=("raw",)), [])
-        self.assertEqual(trace.scans(), (0, 1, 0), "nothing shortlisted, nothing read")
+        self.assertEqual(trace.scans(), (1, 0, 0))
 
     def test_a_zero_vector_is_answered_by_the_exact_scan(self):
         """Every unit vector is equally far from the zero vector, give or take
@@ -427,9 +434,15 @@ class ShortlistLimitTest(EnvCase):
 
 class MeasuredSettingTest(IndexCase):
     """The constants as shipped. The shortlist of 200 was measured on vectors
-    of 2560 dimensions; with fewer bits per vector the order of the bits says
-    less about the order of the distances, so below that dimension a search
-    scans the floats of its layer and the result is exact."""
+    of 2560 dimensions and pays on a large layer only:
+
+      - with fewer bits per vector the order of the bits says less about the
+        order of the distances;
+      - reading 200 float vectors one by one costs about as much as scanning
+        1500 of them in a row, so on a small layer the scan is faster, and it
+        is exact.
+
+    Outside that setting a search scans the floats of its layer."""
 
     SETTING = {}
 
@@ -438,16 +451,24 @@ class MeasuredSettingTest(IndexCase):
         hits = _kbindex.search(conn, query_vector=self.queries[0], **kwargs)
         return trace.scans(), hits
 
+    def lifted(self, **over):
+        """Both conditions lifted for this 64-dimensional fixture, except
+        what ``over`` sets."""
+        setting = {"SHORTLIST_MIN_DIM": DIM, "SHORTLIST_MIN_LAYER": 0}
+        setting.update(over)
+        return patch.multiple(_kbindex, **setting)
+
     def test_the_constants(self):
         self.assertEqual(_kbindex.SHORTLIST_MIN_DIM, 2560)
+        self.assertEqual(_kbindex.SHORTLIST_MIN_LAYER, 2000)
         self.assertEqual(_kbindex.SHORTLIST_PER_POOL, 10)
         self.assertEqual(_kbindex.LAYER_SHORTLIST,
                          _kbindex.SHORTLIST_PER_POOL * _kbindex.LAYER_POOL_FLOOR,
                          "the default shortlist serves exactly the default pool")
 
-    def test_below_the_measured_dimension_the_floats_are_scanned(self):
-        """The fixture has 64 dimensions and a layout 3 table: the bits are
-        there, and they are not used."""
+    def test_as_shipped_this_small_index_is_scanned(self):
+        """The fixture has 64 dimensions, 40 and 160 documents, and a layout
+        3 table: the bits are there, and they are not used."""
         self.assertEqual(_kbindex.vec_layout(self.v3), 3)
         for case in self._cases():
             with self.subTest(**case):
@@ -456,32 +477,162 @@ class MeasuredSettingTest(IndexCase):
                 self.assertEqual(hits, _kbindex.search(
                     self.v2, query_vector=self.queries[0], **case))
 
-    def test_the_dimension_is_the_only_thing_in_the_way_here(self):
+    def test_the_dimension(self):
         case = dict(layers=("memory",), k=3, fusion="cos")
-        with patch.object(_kbindex, "SHORTLIST_MIN_DIM", 65):
-            self.assertEqual(self._scans(self.v3, **case)[0], (1, 0, 0))
-        with patch.object(_kbindex, "SHORTLIST_MIN_DIM", 64):
+        with self.lifted(SHORTLIST_MIN_DIM=DIM + 1):
+            scans, exact = self._scans(self.v3, **case)
+        self.assertEqual(scans, (1, 0, 0))
+        with self.lifted():
             scans, hits = self._scans(self.v3, **case)
         self.assertEqual(scans, (0, 1, 1))
-        self.assertEqual(hits, self._scans(self.v3, **case)[1])
+        self.assertEqual(hits, exact)
+        with self.lifted(SHORTLIST_MIN_DIM=_kbindex.SHORTLIST_MIN_DIM):
+            self.assertEqual(self._scans(self.v3, **case)[0], (1, 0, 0), "as shipped")
 
-    def test_at_the_measured_dimension_the_bits_are_used(self):
-        """An index of the real shape: 2560 dimensions."""
+    def test_the_size_of_a_layer_is_its_room_for_vectors(self):
+        """Read from sqlite-vec's own list of chunks: the documents of the
+        layer, rounded up to whole chunks of VEC_CHUNK_SIZE."""
+        chunk = _kbindex.VEC_CHUNK_SIZE
+        for layer, docs in (("wiki", 40), ("memory", 160)):
+            with self.subTest(layer=layer):
+                self.assertEqual(self.v3.execute(
+                    "SELECT count(*) FROM docs WHERE layer = ?", (layer,)).fetchone()[0], docs)
+                self.assertEqual(_kbindex._layer_slots(self.v3, layer),
+                                 -(-docs // chunk) * chunk)
+        self.assertEqual(_kbindex._layer_slots(self.v3, "raw"), 0, "no such layer")
+
+    def test_a_layer_at_the_floor_is_scanned_and_one_above_it_is_not(self):
+        case = dict(k=3, fusion="cos")
+        for layer in ("wiki", "memory"):
+            slots = _kbindex._layer_slots(self.v3, layer)
+            with self.subTest(layer=layer, slots=slots):
+                with self.lifted(SHORTLIST_MIN_LAYER=slots):
+                    scans, exact = self._scans(self.v3, layers=(layer,), **case)
+                self.assertEqual(scans, (1, 0, 0))
+                self.assertEqual(exact, _kbindex.search(
+                    self.v2, query_vector=self.queries[0], layers=(layer,), **case))
+                with self.lifted(SHORTLIST_MIN_LAYER=slots - 1):
+                    scans, hits = self._scans(self.v3, layers=(layer,), **case)
+                self.assertEqual(scans, (0, 1, 1))
+                self.assertEqual(hits, exact)
+
+    def test_the_size_is_asked_only_when_everything_else_allows_the_shortlist(self):
+        """One small statement, and not on the paths that never use the bits."""
+        case = dict(query_vector=self.queries[0], k=3, fusion="cos")
+        with self.lifted():
+            for conn, kwargs, asked in (
+                    (self.v3, {"layers": ("memory",)}, 1),
+                    (self.v3, {"layers": ("memory",), "pool": 21}, 0),
+                    (self.v3, {"layers": ("wiki", "memory")}, 0),
+                    (self.v3, {"layers": None}, 0),
+                    (self.v2, {"layers": ("memory",)}, 0),
+                    (self.v1, {"layers": ("memory",)}, 0)):
+                with self.subTest(layout=_kbindex.vec_layout(conn), **kwargs):
+                    trace = self.trace(conn)
+                    _kbindex.search(conn, **case, **kwargs)
+                    self.assertEqual(trace.count(SIZE_SQL), asked)
+            with self.env(KB_LAYER_SHORTLIST=0):
+                trace = self.trace(self.v3)
+                _kbindex.search(self.v3, layers=("memory",), **case)
+                self.assertEqual(trace.count(SIZE_SQL), 0)
+        trace = self.trace(self.v3)
+        _kbindex.search(self.v3, layers=("memory",), **case)
+        self.assertEqual(trace.count(SIZE_SQL), 0, "as shipped: the dimension said no")
+
+    def test_a_size_that_cannot_be_read_means_the_exact_scan(self):
+        """The list of chunks is sqlite-vec's own table. Where it cannot be
+        read as expected (here: a layout 1 table, whose chunks carry no
+        layer) the size is 0, and 0 is never large enough for a shortlist."""
+        self.assertEqual(_kbindex._layer_slots(self.v1, "memory"), 0)
+        case = dict(layers=("memory",), k=3, fusion="cos")
+        with self.lifted(SHORTLIST_MIN_LAYER=_kbindex.SHORTLIST_MIN_LAYER):
+            with patch.object(_kbindex, "_layer_slots", return_value=0):
+                scans, hits = self._scans(self.v3, **case)
+        self.assertEqual(scans, (1, 0, 0))
+        self.assertEqual(hits, _kbindex.search(
+            self.v2, query_vector=self.queries[0], **case))
+
+
+class RealShapeTest(EnvCase):
+    """Every constant as shipped, on an index of the shape the shortlist was
+    measured on: 2560 dimensions, and a memory layer with room for more than
+    2000 vectors next to a small wiki layer. This is the test that fails when
+    the conditions together, or a change in sqlite-vec's chunk table, turn
+    the shortlist off for the index it was built for."""
+
+    SETTING = {}
+    DIM = 2560
+    N_MEMORY = 2050
+    N_WIKI = 60
+
+    @classmethod
+    def setUpClass(cls):
         rng = random.Random(2560)
-        docs = [{"path": f"memory/r{n:02d}.md", "layer": "memory", "status": "current",
-                 "body": "real", "vector": [rng.random() - 0.5 for _ in range(2560)],
-                 "file_hash": f"r{n}", "title": f"r {n}", "created": "2026-06-01"}
-                for n in range(30)]
-        conn = _index(3, docs, dim=2560)
-        self.addCleanup(conn.close)
-        query = [v + rng.gauss(0.0, 0.1) for v in docs[7]["vector"]]
-        case = dict(query_vector=query, layers=("memory",), k=3, fusion="cos")
-        trace = self.trace(conn)
-        hits = _kbindex.search(conn, **case)
-        self.assertEqual(trace.scans(), (0, 1, 1))
-        self.assertEqual(hits[0]["path"], "memory/r07.md")
-        with self.env(KB_LAYER_SHORTLIST=0):
-            self.assertEqual(hits, _kbindex.search(conn, **case))
+        cls.base = [rng.random() - 0.5 for _ in range(cls.DIM)]
+
+        def near(noise: float) -> list:
+            return [v + noise * (rng.random() - 0.5) for v in cls.base]
+
+        def far() -> list:
+            return [rng.random() - 0.5 for _ in range(cls.DIM)]
+
+        docs = []
+        for layer, count in (("memory", cls.N_MEMORY), ("wiki", cls.N_WIKI)):
+            for n in range(count):
+                # Thirty documents around the query, each a little farther
+                # than the one before; the rest of the layer points anywhere.
+                vector = near(0.5 + 0.1 * (n // 60)) if n % 60 == 0 else far()
+                docs.append({"path": f"{layer}/{layer[0]}{n:04d}.md", "layer": layer,
+                             "status": "current", "body": "real shape", "vector": vector,
+                             "file_hash": f"{layer[0]}{n}", "title": f"{layer} {n}",
+                             "created": "2026-06-01"})
+        cls.conn = _index(3, docs, dim=cls.DIM)
+        cls.query = near(0.3)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.conn.close()
+
+    def test_the_fixture_is_of_the_real_shape(self):
+        self.assertEqual(_kbindex.vec_layout(self.conn), 3)
+        self.assertEqual(_kbindex.meta_get(self.conn, "dim"), "2560")
+        self.assertGreater(_kbindex._layer_slots(self.conn, "memory"),
+                           _kbindex.SHORTLIST_MIN_LAYER)
+        self.assertLess(_kbindex._layer_slots(self.conn, "memory"),
+                        self.N_MEMORY + _kbindex.VEC_CHUNK_SIZE)
+        self.assertLessEqual(_kbindex._layer_slots(self.conn, "wiki"),
+                             _kbindex.SHORTLIST_MIN_LAYER)
+
+    def test_the_large_layer_is_searched_through_the_bits(self):
+        for fusion, k in (("cos", 3), ("minmax", 5), ("rrf", 20)):
+            with self.subTest(fusion=fusion, k=k):
+                case = dict(query_vector=self.query, layers=("memory",), k=k,
+                            fusion=fusion)
+                trace = self.trace(self.conn)
+                hits = _kbindex.search(self.conn, **case)
+                self.assertEqual(trace.scans(), (0, 1, 1))
+                self.assertEqual(trace.count(SIZE_SQL), 1)
+                self.assertEqual(len(hits), k)
+                self.assertEqual(hits[0]["path"], "memory/m0000.md")
+                with self.env(KB_LAYER_SHORTLIST=0):
+                    trace = self.trace(self.conn)
+                    exact = _kbindex.search(self.conn, **case)
+                    self.assertEqual(trace.scans(), (1, 0, 0))
+                self.assertEqual(hits, exact)
+
+    def test_the_small_layer_next_to_it_is_scanned(self):
+        case = dict(query_vector=self.query, layers=("wiki",), k=3, fusion="cos")
+        trace = self.trace(self.conn)
+        hits = _kbindex.search(self.conn, **case)
+        self.assertEqual(trace.scans(), (1, 0, 0))
+        self.assertEqual(hits[0]["path"], "wiki/w0000.md")
+
+    def test_a_larger_pool_on_the_large_layer_is_scanned(self):
+        trace = self.trace(self.conn)
+        hits = _kbindex.search(self.conn, query_vector=self.query, layers=("memory",),
+                               k=50, fusion="cos")
+        self.assertEqual(trace.scans(), (1, 0, 0))
+        self.assertEqual(len(hits), 50)
 
 
 class FallbackTest(IndexCase):
@@ -764,11 +915,13 @@ class MemoTest(IndexCase):
                           for layer in ("wiki", "memory")]
                 self.assertEqual(shared, plain)
                 self.assertEqual(trace.scans(), (0, 2, 2), "one shortlist per layer")
+                self.assertEqual(trace.count(SIZE_SQL), 2, "the size of each layer, once")
                 trace.clear()
                 again = [_kbindex.search(self.v3, layers=(layer,), memo=memo, **case)
                          for layer in ("wiki", "memory")]
                 self.assertEqual(again, plain)
                 self.assertEqual(trace.scans(), (0, 0, 0))
+                self.assertEqual(trace.count(SIZE_SQL), 0)
 
     def test_a_memo_never_answers_for_another_shortlist_or_pool(self):
         case = dict(query_vector=self.queries[0], layers=("memory",), k=3, fusion="cos")
@@ -798,7 +951,9 @@ class HotPathTest(unittest.TestCase):
             "import sys\n"
             f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
             "import _kbindex\n"
-            "_kbindex.SHORTLIST_MIN_DIM = 8  # the mechanism, on a small fixture\n"
+            "# The mechanism, on a small fixture: the conditions lifted.\n"
+            "_kbindex.SHORTLIST_MIN_DIM = 8\n"
+            "_kbindex.SHORTLIST_MIN_LAYER = 0\n"
             "conn = _kbindex.connect(':memory:')\n"
             "_kbindex.ensure_schema(conn, dim=8, embed_id='t')\n"
             "for n in range(30):\n"

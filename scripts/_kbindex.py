@@ -831,9 +831,11 @@ def _single_layer(layers) -> "str | None":
 #: its layer again, as on layout 2.
 LAYER_SHORTLIST = 200
 
-#: The shortlist is used only in the setting it was measured in. Outside it a
-#: single-layer search scans the floats of its layer, as on layout 2: slower
-#: on a large layer, and exact.
+#: The shortlist is used only in the setting it was measured in: vectors of
+#: at least SHORTLIST_MIN_DIM dimensions, a shortlist of at least
+#: SHORTLIST_PER_POOL times the pool, and a layer with room for more than
+#: SHORTLIST_MIN_LAYER vectors. Outside it a single-layer search scans the
+#: floats of its layer, as on layout 2: slower on a large layer, and exact.
 #:
 #: The fewest dimensions. A bit says on which side of zero one dimension
 #: lies, so the order of the bits follows the order of the distances better
@@ -861,6 +863,27 @@ SHORTLIST_MIN_DIM = 2560
 #: search() and a ``KB_LAYER_SHORTLIST`` below 200. To serve a larger pool
 #: from the bits, set the shortlist to ten times that pool.
 SHORTLIST_PER_POOL = 10
+
+#: The smallest layer: only a layer with room for MORE vectors than this is
+#: searched through the bits (_layer_slots). Reading 200 float vectors one by
+#: one costs a fixed 30-odd ms, whatever the size of the layer; scanning the
+#: floats of the layer costs about 0.02 ms a vector. Below the point where
+#: the two meet the scan is faster, and it is exact, so nothing is given up
+#: for it. Measured in fresh processes, one search each, median of 10, on the
+#: 12,829 real vectors of 2560 dimensions filed as layers of several sizes
+#: (shortlist against scan, on a machine that was busy with something else):
+#:
+#:      619 documents   32 ms   18 ms
+#:     1000             37 ms   27 ms
+#:     1500             38 ms   37 ms
+#:     2000             42 ms   46 ms
+#:     2500             46 ms   56 ms
+#:     3000             46 ms   67 ms
+#:
+#: The fixed cost includes one pass over the ids of the whole table, so the
+#: meeting point moves up a little as the index grows; 2000 is where the
+#: shortlist had begun to win on this one.
+SHORTLIST_MIN_LAYER = 2000
 
 
 def layer_shortlist() -> int:
@@ -895,6 +918,35 @@ def _knn(conn: sqlite3.Connection, blob: bytes, pool: int,
         "SELECT doc_id, distance FROM vec_docs WHERE embedding MATCH ? "
         "AND layer = ? ORDER BY distance LIMIT ?",
         (blob, layer, pool)).fetchall()
+
+
+def _layer_slots(conn: sqlite3.Connection, layer: str) -> int:
+    """How many vectors the layer's part of a layout 2 or 3 vector table has
+    room for: its documents, rounded up to whole chunks (and more than that
+    after many deletions, until the freed places are used again). 0 for a
+    layer without vectors, and 0 when it cannot be read.
+
+    This is what a scan of the layer walks through, so it is the size that
+    decides between the scan and the shortlist (SHORTLIST_MIN_LAYER).
+
+    Read from ``vec_docs_chunks``, sqlite-vec's own list of chunks, as
+    scripts/_corpus.py reads its vector chunks: that table is internal to
+    sqlite-vec (pinned in requirements.txt). It is read here because nothing
+    else answers the question at this price: 0.1 ms, measured on 12,829
+    vectors in 803 chunks, where counting the layer's rows in ``docs``, which
+    has no index on layer, took 5 to 8 ms for the small layer. Nothing
+    depends on it but the choice between two ways to the same hits: should
+    the table not be there or look different, the answer is 0 and the search
+    scans the floats, which is exact. tests/test_bit_shortlist.py checks the
+    number against ``docs`` and fails when the shortlist is never used.
+    """
+    try:
+        row = conn.execute(
+            "SELECT sum(size) FROM vec_docs_chunks WHERE partition00 = ?",
+            (layer,)).fetchone()
+    except sqlite3.Error:
+        return 0
+    return int(row[0] or 0) if row else 0
 
 
 def _knn_shortlist(conn: sqlite3.Connection, blob: bytes, pool: int,
@@ -956,7 +1008,7 @@ class SearchMemo:
     The prompt hook searches the same index twice with the same query vector,
     once per layer. What search() reads that does not depend on the statuses,
     the floor or the fusion mode is kept here: the table layout, the document
-    count, the unit_norm flag, and the KNN rows.
+    count, the size of a layer, the unit_norm flag, and the KNN rows.
 
     What that saves depends on the layout of the index. On layout 1 the KNN
     has no layer filter, so the wiki search and the memory search ask the very
@@ -982,6 +1034,7 @@ class SearchMemo:
         self._total = None
         self._layout = None
         self._meta: dict = {}
+        self._slots: dict = {}
         self._knn: dict = {}
 
     def layout(self) -> int:
@@ -998,6 +1051,11 @@ class SearchMemo:
         if key not in self._meta:
             self._meta[key] = meta_get(self.conn, key)
         return self._meta[key]
+
+    def layer_slots(self, layer: str) -> int:
+        if layer not in self._slots:
+            self._slots[layer] = _layer_slots(self.conn, layer)
+        return self._slots[layer]
 
     def knn(self, blob: bytes, pool: int, layer: "str | None" = None,
             shortlist: int = 0) -> list:
@@ -1045,7 +1103,7 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
 
     ``memo`` (optional, see SearchMemo) lets a caller that searches the same
     connection more than once reuse the table layout, the document count, the
-    unit_norm flag and the KNN rows. None, the default, runs every statement
+    size of a layer, the unit_norm flag and the KNN rows. None, the default, runs every statement
     itself. The rows returned are the same either way.
 
     ONE layer or several. On an index of layout 2 or 3 (vectors stored per
@@ -1057,20 +1115,24 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         to 20, and never fewer than k. A pool over the whole corpus is no
         longer needed to keep a small layer from being crowded out by a large
         one (TASK-10): nothing else is in the scan.
-      - on layout 3 those candidates come from the bit vectors: the
+      - on layout 3 those candidates can come from the bit vectors: the
         layer_shortlist() documents (200) nearest by bits, of which the exact
         distance is then read, and the nearest of those fill the pool (see
         _knn_shortlist, and the limit described there). The hits are those of
         the float scan whenever the pool's true candidates are among those
-        200. Only a pool of at most a tenth of the shortlist is read that
-        way (SHORTLIST_PER_POOL: 200 for the pool of 20). A larger pool is
-        never filled from a shortlist that was not measured for it: the
-        search then scans the floats of the layer, as on layout 2, and so it
-        does with ``KB_LAYER_SHORTLIST=0`` and for a pool that holds two
-        documents at exactly the same distance. The bits are used only in
-        the setting the shortlist was measured in: an index of fewer than
-        SHORTLIST_MIN_DIM (2560) dimensions is searched by scanning the
-        floats of the layer, and that result is exact.
+        200. That way is taken only in the setting it was measured in:
+
+          * vectors of at least SHORTLIST_MIN_DIM (2560) dimensions;
+          * a layer with room for more than SHORTLIST_MIN_LAYER (2000)
+            vectors: on a smaller one the scan is as fast or faster;
+          * a shortlist of at least SHORTLIST_PER_POOL (10) times the pool:
+            200 for the pool of 20. A larger pool is never filled from a
+            shortlist that was not measured for it.
+
+        In every other case the search scans the floats of the layer, as on
+        layout 2, and the result is exact. So it does with
+        ``KB_LAYER_SHORTLIST=0``, and for a pool that holds two documents at
+        exactly the same distance.
       - the lexical arm is restricted to the same layer. Its LIMIT is the
         pool, and a pool this small, taken over every layer, could hold no
         document of the requested layer at all.
@@ -1127,15 +1189,21 @@ def search(conn: sqlite3.Connection, *, query_vector, query_text: str = "",
         # Never below k: a smaller pool would return fewer hits than asked.
         limit = min(max(int(pool), int(k), 1), VEC0_MAX_K)
     blob = _serialize(unit(query_vector))
-    # The bits only where they were measured to fill the pool: one layer, a
-    # table that has them, vectors of at least the measured dimension (4
-    # bytes per dimension in the blob), and a shortlist of at least
-    # SHORTLIST_PER_POOL times the pool.
+    # The bits only where they were measured to fill the pool, and to pay:
+    # one layer, a table that has them, vectors of at least the measured
+    # dimension (4 bytes per dimension in the blob), a shortlist of at least
+    # SHORTLIST_PER_POOL times the pool, and a layer large enough. The size
+    # of the layer is asked last, because it is the one that costs a
+    # statement.
     shortlist = 0
     if layer is not None and layout >= 3 and len(blob) // 4 >= SHORTLIST_MIN_DIM:
         shortlist = layer_shortlist()
     if limit * SHORTLIST_PER_POOL > shortlist:
         shortlist = 0
+    if shortlist:
+        slots = _layer_slots(conn, layer) if memo is None else memo.layer_slots(layer)
+        if slots <= SHORTLIST_MIN_LAYER:
+            shortlist = 0
     if memo is not None:
         vec_rows = memo.knn(blob, limit, layer, shortlist)
     elif shortlist:
