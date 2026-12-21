@@ -37,14 +37,48 @@ VEC0_MAX_K = 4096
 #:   2  the same table, ``vec_docs``, with ``layer TEXT PARTITION KEY``.
 #:      sqlite-vec keeps each layer in chunks of its own, so a search that
 #:      names one layer reads that layer's vectors only.
+#:   3  layout 2 with a second vector column, ``embedding_bit bit[N]``: the
+#:      sign of every dimension, one bit each, derived in SQL from the float
+#:      vector (vec_quantize_binary). A search for one layer reads the bits
+#:      of that layer (320 bytes per document at 2560 dimensions, where the
+#:      floats are 10 KB), takes a shortlist by Hamming distance and asks the
+#:      exact distance of the shortlisted documents only. The floats stay:
+#:      they give the exact distance, the cosine of the relevance floor, and
+#:      everything the other readers read. The table also gets a smaller
+#:      chunk size, see VEC_CHUNK_SIZE.
 #:
-#: The table NAME did not change, on purpose: every reader that asks for no
+#: The table NAME did not change, on purpose, and neither did the float
+#: column, which stays the first vector column: every reader that asks for no
 #: layer (kb-mcp, kb-presearch, _maintenance, _corpus, atlas) runs the SQL it
 #: always ran and gets every layer, as before. See vec_layout() for how code
-#: tells the two apart and migrate_vec_layout() for the way from 1 to 2.
-SCHEMA_VERSION = 2
+#: tells the layouts apart and migrate_vec_layout() for the way up.
+#:
+#: Not every index can be layout 3: sqlite-vec quantises only vectors whose
+#: length is a multiple of 8. An index of another dimension keeps layout 2
+#: (layout_for).
+SCHEMA_VERSION = 3
+
+#: Vectors per chunk in the vector table of layout 3 (sqlite-vec's own
+#: default is 1024; it must be a multiple of 8).
+#:
+#: sqlite-vec keeps the float vectors of one chunk in ONE blob, and reads a
+#: single vector by walking that blob's page chain from its start. At 1024
+#: vectors of 2560 dimensions the blob is 10 MB, 2560 pages, and reading the
+#: 200 shortlisted vectors of one search took 2.8 s on a copy of a real index
+#: (12,829 documents), ten times the scan the shortlist was meant to replace.
+#: At 16 the blob is 160 KB and the same 200 reads took 30-45 ms. Measured on
+#: that index in fresh processes, one memory search plus one wiki search, on
+#: a machine that was busy with something else: 88 ms at 8, 87 ms at 16,
+#: 105 ms at 32, against 301 ms for the float scans of layout 2. Smaller
+#: chunks make the scan of the bits slower (more chunks to step through) and
+#: the reads of the floats faster; 16 is where the two meet. The scan of
+#: every float vector of a layer, which the exact path still runs, was not
+#: slower for it: 293 ms at 8 against 301 ms at 1024.
+VEC_CHUNK_SIZE = 16
 
 _LAYER_PARTITION = re.compile(r"\blayer\s+text\s+partition\s+key\b", re.IGNORECASE)
+_BIT_COLUMN = re.compile(r"\bembedding_bit\s+bit\s*\[", re.IGNORECASE)
+_FLOAT_COLUMN = re.compile(r"\bembedding\s+float\s*\[\s*(\d+)\s*\]", re.IGNORECASE)
 
 
 class IndexUnavailable(RuntimeError):
@@ -133,16 +167,44 @@ def connect(path=None) -> sqlite3.Connection:
         ) from exc
 
 
-def _vec_docs_ddl(dim: int) -> str:
-    """The vector table of layout 2. One place, so a new index and a migrated
-    one cannot end up with different tables."""
+def layout_for(dim: int) -> int:
+    """The layout a NEW vector table of this dimension gets: 3, or 2 when the
+    dimension is no multiple of 8. vec_quantize_binary refuses such a vector
+    ("requires vectors with a length divisible by 8"), so there would be
+    nothing to put in the bit column."""
+    return SCHEMA_VERSION if int(dim) % 8 == 0 else 2
+
+
+def _vec_docs_ddl(dim: int, layout: "int | None" = None) -> str:
+    """The vector table of layout 3 or 2 (``layout``; by default what a new
+    table of this dimension gets). One place, so a new index and a migrated
+    one cannot end up with different tables.
+
+    The float column comes first. sqlite-vec numbers its chunk tables by
+    vector column, and scripts/_corpus.py reads the first one,
+    vec_docs_vector_chunks00, as float32.
+    """
+    dim = int(dim)
+    if (layout_for(dim) if layout is None else layout) >= 3:
+        return ("CREATE VIRTUAL TABLE IF NOT EXISTS vec_docs USING vec0("
+                f"doc_id INTEGER PRIMARY KEY, layer TEXT PARTITION KEY, "
+                f"embedding float[{dim}], embedding_bit bit[{dim}], "
+                f"chunk_size={VEC_CHUNK_SIZE})")
     return ("CREATE VIRTUAL TABLE IF NOT EXISTS vec_docs USING vec0("
             f"doc_id INTEGER PRIMARY KEY, layer TEXT PARTITION KEY, "
-            f"embedding float[{int(dim)}])")
+            f"embedding float[{dim}])")
+
+
+def _vec_docs_sql(conn: sqlite3.Connection) -> str:
+    """The definition of the vector table as this index file stores it."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_docs'").fetchone()
+    return (row[0] or "") if row else ""
 
 
 def vec_layout(conn: sqlite3.Connection) -> int:
-    """Layout of this index file's vector table: 2, 1, or 0 without the table.
+    """Layout of this index file's vector table: 3, 2, 1, or 0 without the
+    table.
 
     Read from the table's own definition, not from the meta stamp. The file
     outlives the code: CREATE ... IF NOT EXISTS keeps a table that an older
@@ -153,11 +215,50 @@ def vec_layout(conn: sqlite3.Connection) -> int:
     74 us on a fresh read-only connection, 29 us after that), and it works
     without the vec0 extension.
     """
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_docs'").fetchone()
-    if not row or not row[0]:
+    sql = _vec_docs_sql(conn)
+    if not sql:
         return 0
-    return 2 if _LAYER_PARTITION.search(row[0]) else 1
+    if not _LAYER_PARTITION.search(sql):
+        return 1
+    return 3 if _BIT_COLUMN.search(sql) else 2
+
+
+def wanted_layout(conn: sqlite3.Connection) -> int:
+    """The layout this index file's vector table should have: what a new
+    table of its dimension gets (layout_for); 0 without the table. Lower
+    than vec_layout() never; higher means a migration is still to run."""
+    sql = _vec_docs_sql(conn)
+    found = _FLOAT_COLUMN.search(sql)
+    if not found:
+        return 0
+    return max(layout_for(int(found.group(1))), vec_layout(conn))
+
+
+#: The insert of one vector, per layout. Layouts 2 and 3 name the layer: an
+#: insert without it succeeds and lands in a NULL partition, where no search
+#: for one layer ever looks. Layout 3 derives the bits from the same blob in
+#: the same statement, so a float cannot be stored without its bits, or with
+#: the bits of another vector. (sqlite-vec refuses an insert that leaves a
+#: vector column out: that is what stops older code from writing into a
+#: layout 3 table.)
+_INSERT_VECTOR = {
+    1: "INSERT INTO vec_docs(doc_id, embedding) VALUES (?, ?)",
+    2: "INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
+    3: ("INSERT INTO vec_docs(doc_id, layer, embedding, embedding_bit) "
+        "VALUES (?, ?, ?, vec_quantize_binary(?))"),
+}
+
+
+def _insert_vector(conn: sqlite3.Connection, layout: int, doc_id: int,
+                   layer, blob: bytes) -> None:
+    """Store one float vector (and on layout 3 its bits) in a table of the
+    given layout. The row must not exist yet."""
+    if layout >= 3:
+        conn.execute(_INSERT_VECTOR[3], (doc_id, layer, blob, blob))
+    elif layout == 2:
+        conn.execute(_INSERT_VECTOR[2], (doc_id, layer, blob))
+    else:
+        conn.execute(_INSERT_VECTOR[1], (doc_id, blob))
 
 
 def ensure_schema(conn: sqlite3.Connection, dim: int, embed_id: str) -> None:
@@ -166,7 +267,7 @@ def ensure_schema(conn: sqlite3.Connection, dim: int, embed_id: str) -> None:
         "CREATE TABLE IF NOT EXISTS docs ("
         "doc_id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, "
         "layer TEXT, status TEXT, hash TEXT, title TEXT, created TEXT)")
-    # IF NOT EXISTS: an index made before layout 2 keeps its table here. It
+    # IF NOT EXISTS: an index made in an older layout keeps its table here. It
     # stays fully usable (upsert and search both ask vec_layout), and only
     # migrate_vec_layout() or a rebuild changes it.
     conn.execute(_vec_docs_ddl(dim))
@@ -291,16 +392,10 @@ def upsert(conn: sqlite3.Connection, *, path: str, layer: str, status: str,
             "VALUES (?,?,?,?,?,?)", (path, layer, status, file_hash, title, created))
         doc_id = cur.lastrowid
     conn.execute("INSERT INTO fts_docs(rowid, body) VALUES (?, ?)", (doc_id, body))
-    # Layout 2 files the vector under its layer. The layer MUST be named: an
-    # insert without it succeeds and lands in a NULL partition, where no search
-    # for one layer ever looks. A layout 1 table has no such column.
-    blob = _serialize(unit(vector))
-    if vec_layout(conn) >= 2:
-        conn.execute("INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
-                     (doc_id, layer, blob))
-    else:
-        conn.execute("INSERT INTO vec_docs(doc_id, embedding) VALUES (?, ?)",
-                     (doc_id, blob))
+    # The statement depends on the table this file has (see _INSERT_VECTOR):
+    # layouts 2 and 3 file the vector under its layer, layout 3 stores its
+    # bits with it. The delete above took both away on every layout.
+    _insert_vector(conn, vec_layout(conn), doc_id, layer, _serialize(unit(vector)))
     for s in sources or ():
         conn.execute("INSERT OR IGNORE INTO doc_sources(doc_id, source) VALUES (?, ?)",
                      (doc_id, str(s)))
@@ -365,9 +460,11 @@ def prune(conn: sqlite3.Connection, keep_paths: set, layers=None) -> int:
     return len(gone)
 
 
-# --- layout 1 -> layout 2 ----------------------------------------------------
+# --- an older layout -> the current one ---------------------------------------
 #
-# In place, in ONE transaction, and without the embed backend.
+# From layout 1 or 2 to layout 3 (to layout 2 for an index whose dimension
+# cannot carry bits, see layout_for). In place, in ONE transaction, and
+# without the embed backend.
 #
 # In place, because the file cannot be swapped: on Windows neither unlink nor
 # os.replace works while a reader holds the index (WinError 32 / 5), and the
@@ -381,7 +478,8 @@ def prune(conn: sqlite3.Connection, keep_paths: set, layers=None) -> int:
 # behind: the log is discarded and the next run starts again.
 #
 # Without the backend, because the vectors are already here. They are copied
-# byte for byte, so nothing is embedded, normalised or rounded again.
+# byte for byte, so nothing is embedded, normalised or rounded again, and the
+# bits of layout 3 are derived from the copied floats by sqlite-vec itself.
 
 #: Page cache for the migrating connection, in KiB. This is the whole
 #: difference between minutes and seconds. vec0 keeps 1024 vectors in one blob
@@ -441,30 +539,40 @@ def empty_log(conn: sqlite3.Connection, tries: int = 1, pause: float = 0.0) -> b
 
 
 def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None":
-    """Turn a layout 1 vector table into layout 2. None when there is nothing
-    to do (already layout 2, or no vector table at all).
+    """Bring a vector table of an older layout to the layout it should have:
+    layout 3, or layout 2 when its dimension cannot carry bits (layout_for).
+    None when there is nothing to do (already there, or no vector table).
 
     ``conn`` is a read-write connection (connect()). ``progress`` is an
     optional factory ``progress(total)`` giving a context manager with
     ``step()``, called once per vector written (see _progress.Progress).
 
-    Returns {"vectors", "orphans", "layers", "seconds", "log_emptied"}:
+    Returns {"from_layout", "layout", "vectors", "orphans", "layers",
+    "seconds", "log_emptied"}: the layout it was and the one it is now,
     vectors written, vectors left out because no doc refers to them, the count
     per layer, how long it took, and whether the write-ahead log could be
     emptied afterwards (see empty_log; False is not a failure of the
     migration). Raises, with the old table untouched, when the counts do not
-    add up or a vector reads back differently.
+    add up, a vector reads back differently, or its bits are not the bits of
+    that vector.
+
+    Every vector is filed under the layer of its document. A layout 2 table
+    that older code wrote into without naming the layer (misfiled_vectors) is
+    put right on the way.
     """
-    if vec_layout(conn) != 1:
+    layout = vec_layout(conn)
+    if not layout or layout >= SCHEMA_VERSION:
         return None
     started = time.monotonic()
-    sql = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_docs'").fetchone()[0]
-    found = re.search(r"float\[(\d+)\]", sql)
+    sql = _vec_docs_sql(conn)
+    found = _FLOAT_COLUMN.search(sql)
     if not found:
         raise IndexUnavailable("schema_error",
-                               f"vec_docs has no float[N] column: {sql}")
+                               f"vec_docs has no embedding float[N] column: {sql}")
     dim = int(found.group(1))
+    target = layout_for(dim)
+    if layout >= target:
+        return None
     conn.commit()
     cache_before = conn.execute("PRAGMA cache_size").fetchone()[0]
     conn.execute(f"PRAGMA cache_size=-{MIGRATE_CACHE_KIB}")
@@ -490,7 +598,7 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
                 f"copied {copied} of {total} vectors, {damaged or 0} of the wrong size")
 
         conn.execute("DROP TABLE vec_docs")
-        conn.execute(_vec_docs_ddl(dim))
+        conn.execute(_vec_docs_ddl(dim, target))
         layers = [r[0] for r in conn.execute(
             "SELECT DISTINCT layer FROM docs ORDER BY layer")]
         expected = conn.execute(
@@ -510,9 +618,7 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
                     "CROSS JOIN temp.kb_vec_migrate m ON m.doc_id = d.doc_id "
                     "WHERE d.layer IS ? ORDER BY d.doc_id", (layer,))
                 for doc_id, blob in rows:
-                    conn.execute(
-                        "INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
-                        (doc_id, layer, blob))
+                    _insert_vector(conn, target, doc_id, layer, blob)
                     per_layer[layer] = per_layer.get(layer, 0) + 1
                     written_ids.append(doc_id)
                     if tracker is not None:
@@ -527,17 +633,23 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
             raise IndexUnavailable(
                 "migration_failed",
                 f"{written} vectors written where {expected} were expected")
+        read_back = ("SELECT embedding, embedding_bit = vec_quantize_binary(embedding) "
+                     "FROM vec_docs WHERE doc_id = ?" if target >= 3 else
+                     "SELECT embedding, 1 FROM vec_docs WHERE doc_id = ?")
         for doc_id in _evenly(written_ids, MIGRATE_SAMPLE):
             kept = conn.execute("SELECT embedding FROM temp.kb_vec_migrate "
                                 "WHERE doc_id = ?", (doc_id,)).fetchone()
-            now = conn.execute("SELECT embedding FROM vec_docs WHERE doc_id = ?",
-                               (doc_id,)).fetchone()
+            now = conn.execute(read_back, (doc_id,)).fetchone()
             if not now or bytes(now[0]) != bytes(kept[0]):
                 raise IndexUnavailable(
                     "migration_failed", f"vector of doc {doc_id} changed on the way")
+            if not now[1]:
+                raise IndexUnavailable(
+                    "migration_failed",
+                    f"the bit vector of doc {doc_id} is not that of its float vector")
         conn.execute("DROP TABLE temp.kb_vec_migrate")
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-                     (str(SCHEMA_VERSION),))
+                     (str(target),))
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -547,22 +659,25 @@ def migrate_vec_layout(conn: sqlite3.Connection, progress=None) -> "dict | None"
     # The whole vector table went through the log. Empty it now: this
     # connection may not be the last one to close.
     emptied = empty_log(conn, MIGRATE_CHECKPOINT_TRIES, MIGRATE_CHECKPOINT_PAUSE)
-    return {"vectors": written, "orphans": total - written,
+    return {"from_layout": layout, "layout": target,
+            "vectors": written, "orphans": total - written,
             "layers": {str(k): v for k, v in per_layer.items()},
             "seconds": time.monotonic() - started, "log_emptied": emptied}
 
 
 def misfiled_vectors(conn: sqlite3.Connection) -> list:
-    """[(doc_id, layer)] for every vector of a layout 2 table that is not
-    filed under the layer of its document; ``layer`` is where it belongs.
+    """[(doc_id, layer)] for every vector of a layout 2 or 3 table that is
+    not filed under the layer of its document; ``layer`` is where it belongs.
 
-    upsert() cannot cause this. Code from before layout 2 can: its insert
-    names no layer, succeeds on a layout 2 table, and leaves the vector in a
-    partition of its own (NULL). A search over every layer still reads it; a
-    search for one layer, which is what the prompt hook runs, never does. It
-    happens when the tooling is rolled back after the migration, when an older
-    checkout runs against the same vault, or when an old builder is still
-    writing while the migration commits.
+    upsert() cannot cause this. On layout 2, code from before layout 2 can:
+    its insert names no layer, succeeds, and leaves the vector in a partition
+    of its own (NULL). A search over every layer still reads it; a search for
+    one layer, which is what the prompt hook runs, never does. It happens when
+    the tooling is rolled back after the migration, when an older checkout
+    runs against the same vault, or when an old builder is still writing while
+    the migration commits. On layout 3 older code cannot do it, because its
+    insert is refused (see _INSERT_VECTOR); the check stays for a row written
+    any other way.
 
     One scan of the vector table's ids and layers, no vector is read: measured
     145 ms on 12,829 vectors, the same at 64 and at 512 dimensions. For the
@@ -581,11 +696,13 @@ def repair_vec_layers(conn: sqlite3.Connection) -> int:
     many were moved (see misfiled_vectors).
 
     A partition key cannot be updated in place, so each vector is taken out
-    and put back, byte for byte, in one transaction: all of them or none.
+    and put back, byte for byte, in one transaction: all of them or none. On
+    layout 3 its bits are derived again from the same float vector.
     """
     rows = misfiled_vectors(conn)
     if not rows:
         return 0
+    layout = vec_layout(conn)
     conn.commit()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -593,8 +710,7 @@ def repair_vec_layers(conn: sqlite3.Connection) -> int:
             blob = bytes(conn.execute(
                 "SELECT embedding FROM vec_docs WHERE doc_id = ?", (doc_id,)).fetchone()[0])
             conn.execute("DELETE FROM vec_docs WHERE doc_id = ?", (doc_id,))
-            conn.execute("INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
-                         (doc_id, layer, blob))
+            _insert_vector(conn, layout, doc_id, layer, blob)
         conn.commit()
     except BaseException:
         conn.rollback()

@@ -1,4 +1,4 @@
-"""The v1 index layout, frozen: what `_kbindex` created and wrote up to v0.41.0.
+"""The older index layouts, frozen: what `_kbindex` created and wrote before.
 
 An index file outlives the code that made it: `ensure_schema` uses
 `CREATE ... IF NOT EXISTS`, so an existing vault keeps its old `vec_docs` table
@@ -6,9 +6,14 @@ until it is migrated, and `kb-experience-index.db` keeps it for as long as that
 file lives. Tests that claim "new code still works on an old index" need an old
 index that the new code did not make.
 
-So the statements below are copied from `scripts/_kbindex.py` at v0.41.0
-(commit e88c722) and must NOT follow later changes of that module. They are the
-reference, not the subject.
+So the statements below are copied from `scripts/_kbindex.py` and must NOT
+follow later changes of that module. They are the reference, not the subject.
+
+  - layout 1: v0.41.0 (commit e88c722), one vector table over every layer;
+  - layout 2: commit 95fbfd4, the same table with `layer TEXT PARTITION KEY`.
+
+Layout 3 (a bit vector next to every float vector) is what the module under
+test makes today; `make_index(conn, 3, ...)` hands out the live statements.
 """
 from __future__ import annotations
 
@@ -203,11 +208,78 @@ def legacy_search(conn: sqlite3.Connection, *, query_vector, query_text: str = "
     return out[:k]
 
 
+# --- layout 2 as commit 95fbfd4 made and wrote it ------------------------------
+
+#: The vector table of layout 2: stored per layer, floats only.
+V2_VEC_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS vec_docs USING vec0("
+              "doc_id INTEGER PRIMARY KEY, layer TEXT PARTITION KEY, "
+              "embedding float[{dim}])")
+
+
+def ensure_v2_schema(conn: sqlite3.Connection, dim: int, embed_id: str) -> None:
+    """`_kbindex.ensure_schema` as it was at 95fbfd4, for a file without a
+    vector table: layout 2, stamped as 2."""
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS docs ("
+        "doc_id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, "
+        "layer TEXT, status TEXT, hash TEXT, title TEXT, created TEXT)")
+    conn.execute(V2_VEC_DDL.format(dim=int(dim)))
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(body)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS doc_sources ("
+        "doc_id INTEGER NOT NULL, source TEXT NOT NULL, "
+        "PRIMARY KEY (doc_id, source))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_sources_source "
+                 "ON doc_sources(source)")
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('dim', ?)", (str(int(dim)),))
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('embed_id', ?)", (embed_id,))
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')")
+    conn.commit()
+
+
+def v2_upsert(conn: sqlite3.Connection, *, path: str, layer: str, status: str,
+              body: str, vector, file_hash: str, title: str = "",
+              created: str = "", sources=()) -> int:
+    """`_kbindex.upsert` as it was at 95fbfd4 on a layout 2 table: the vector
+    row names its layer and nothing else."""
+    row = conn.execute("SELECT doc_id FROM docs WHERE path=?", (path,)).fetchone()
+    if row:
+        doc_id = row[0]
+        conn.execute(
+            "UPDATE docs SET layer=?, status=?, hash=?, title=?, created=? WHERE doc_id=?",
+            (layer, status, file_hash, title, created, doc_id))
+        conn.execute("DELETE FROM fts_docs WHERE rowid=?", (doc_id,))
+        conn.execute("DELETE FROM vec_docs WHERE doc_id=?", (doc_id,))
+        conn.execute("DELETE FROM doc_sources WHERE doc_id=?", (doc_id,))
+    else:
+        cur = conn.execute(
+            "INSERT INTO docs(path, layer, status, hash, title, created) "
+            "VALUES (?,?,?,?,?,?)", (path, layer, status, file_hash, title, created))
+        doc_id = cur.lastrowid
+    conn.execute("INSERT INTO fts_docs(rowid, body) VALUES (?, ?)", (doc_id, body))
+    conn.execute("INSERT INTO vec_docs(doc_id, layer, embedding) VALUES (?, ?, ?)",
+                 (doc_id, layer, _kbindex._serialize(_kbindex.unit(vector))))
+    for s in sources or ():
+        conn.execute("INSERT OR IGNORE INTO doc_sources(doc_id, source) VALUES (?, ?)",
+                     (doc_id, str(s)))
+    conn.commit()
+    return doc_id
+
+
 def make_index(conn: sqlite3.Connection, layout: int, dim: int, embed_id: str):
     """Create an index of the given layout on ``conn``; returns the upsert that
-    belongs to it (the frozen one for layout 1, the live one for layout 2)."""
+    belongs to it: the frozen ones for layouts 1 and 2, the live one for
+    layout 3 (which needs a dimension that is a multiple of 8)."""
     if layout == 1:
         ensure_legacy_schema(conn, dim, embed_id)
         return legacy_upsert
+    if layout == 2:
+        ensure_v2_schema(conn, dim, embed_id)
+        return v2_upsert
+    if layout != 3:
+        raise ValueError(f"no such index layout: {layout}")
     _kbindex.ensure_schema(conn, dim=dim, embed_id=embed_id)
+    if _kbindex.vec_layout(conn) != 3:
+        raise AssertionError(f"a new index of {dim} dimensions is not layout 3")
     return _kbindex.upsert

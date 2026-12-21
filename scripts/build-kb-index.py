@@ -129,8 +129,9 @@ def _collect():
 
 
 def _repair_layers(conn) -> None:
-    """Put vectors back that older code wrote into a layout 2 index without
-    their layer. Reported, never fatal: the run goes on either way."""
+    """Put vectors back that are not filed under the layer of their document
+    (older code wrote them into a layout 2 index without it). Reported, never
+    fatal: the run goes on either way."""
     try:
         moved = _kbindex.repair_vec_layers(conn)
     except Exception as e:
@@ -161,50 +162,64 @@ def _empty_leftover_log(conn) -> None:
         pass  # the next run tries again
 
 
+#: What each layout is, for the lines this run prints.
+_LAYOUT_NAMES = {2: "per laag", 3: "per laag, met een bitvector per document"}
+
+
 def _migrate_layout(conn) -> None:
     """Bring an index that is kept to the current vector-table layout.
 
-    Layout 2 stores the vectors per layer (see _kbindex.SCHEMA_VERSION). The
-    vectors are copied inside the index file, so this needs no embed backend
-    and runs before the probe: an index that survives this run is migrated even
-    when the model is down. In place and in one transaction, so a prompt that
+    Layout 3 stores the vectors per layer, each with a bit vector next to it
+    (see _kbindex.SCHEMA_VERSION); an index whose dimension is no multiple of
+    8 stops at layout 2. The vectors are copied inside the index file and the
+    bits are derived from them there, so this needs no embed backend and runs
+    before the probe: an index that survives this run is migrated even when
+    the model is down. In place and in one transaction, so a prompt that
     arrives meanwhile reads the old table until the commit and the new one
     after it; a run that is stopped halfway changes nothing.
 
     A failure is reported and is not fatal. The old layout stays fully usable,
-    search just reads every layer's vectors as it always did.
+    search just reads the float vectors as it did.
 
-    An index that IS layout 2 is checked for vectors that older code wrote
-    into it without their layer (_kbindex.misfiled_vectors): a search for one
-    layer cannot see those, and nothing else would put them back, because the
-    hash of such a document matches and the run skips it.
+    An index that IS in its layout is checked for vectors that are not filed
+    under the layer of their document (_kbindex.misfiled_vectors): a search
+    for one layer cannot see those, and nothing else would put them back,
+    because the hash of such a document matches and the run skips it. Code
+    from before layout 2 does that to a layout 2 index. It cannot do it to a
+    layout 3 index: sqlite-vec refuses its insert, which names no bit vector.
     """
     try:
         layout = _kbindex.vec_layout(conn)
+        wanted = _kbindex.wanted_layout(conn)
     except Exception:
         return
-    if layout >= 2:
-        _repair_layers(conn)
+    if not layout:
+        return
+    if layout >= wanted:
+        if layout >= 2:
+            _repair_layers(conn)
         _empty_leftover_log(conn)
         return
     try:
-        if layout != 1:
-            return
         total = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
-        print(f"kb-index: vectortabel naar indeling {_kbindex.SCHEMA_VERSION} "
-              f"(per laag), {total} documenten; de bestaande index blijft "
-              f"bruikbaar tot dit klaar is", file=sys.stderr)
+        print(f"kb-index: vectortabel van indeling {layout} naar {wanted} "
+              f"({_LAYOUT_NAMES.get(wanted, '?')}), {total} documenten; de "
+              f"bestaande index blijft bruikbaar tot dit klaar is", file=sys.stderr)
         done = _kbindex.migrate_vec_layout(
             conn, progress=lambda n: Progress(n, "vectoren per laag opslaan"))
     except Exception as e:
         print(f"kb-index: vectortabel niet omgezet ({type(e).__name__}: {e}); "
               f"de index werkt verder in de oude indeling, volgende run opnieuw",
               file=sys.stderr)
+        if layout >= 2:
+            # The migration would have filed these; without it they stay
+            # invisible to a search for one layer.
+            _repair_layers(conn)
         return
     if done:
         per_layer = ", ".join(f"{k} {v}" for k, v in sorted(done["layers"].items()))
-        print(f"kb-index: vectortabel omgezet naar indeling "
-              f"{_kbindex.SCHEMA_VERSION}: {done['vectors']} vectoren ({per_layer}), "
+        print(f"kb-index: vectortabel omgezet van indeling {done['from_layout']} "
+              f"naar {done['layout']}: {done['vectors']} vectoren ({per_layer}), "
               f"{done['orphans']} zonder document weggelaten, "
               f"{done['seconds']:.1f}s")
         if not done.get("log_emptied", True):

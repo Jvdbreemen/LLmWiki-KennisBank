@@ -16,6 +16,14 @@ What these tests hold:
   - `build-kb-index.py` runs that migration by itself;
   - the other readers of the vector table still read a layout 2 index.
 
+Since layout 3 (a bit vector next to every float vector, see
+tests/test_bit_layout.py) a new index is layout 2 only when its dimension is
+no multiple of 8, because such a vector cannot be quantised. The classes up to
+the builder work at 4 dimensions for that reason: they hold the layout 2 that
+the module under test still makes, writes and migrates to. The builder tests
+use 8 dimensions, where the index it builds and migrates to is layout 3; the
+layout 2 index they start from is the frozen one of commit 95fbfd4.
+
 Real sqlite-vec, fake low-dimensional vectors, no embedding model.
 """
 from __future__ import annotations
@@ -124,8 +132,10 @@ class LayoutSchemaTest(unittest.TestCase):
 
     def test_a_new_index_is_partitioned_by_layer_and_stamped(self):
         _kbindex.ensure_schema(self.conn, dim=DIM, embed_id=EMBED_ID)
-        self.assertEqual(_kbindex.SCHEMA_VERSION, 2)
+        self.assertEqual(_kbindex.layout_for(DIM), 2,
+                         "4 dimensions cannot carry bits: this file tests layout 2")
         self.assertEqual(_kbindex.vec_layout(self.conn), 2)
+        self.assertNotIn("embedding_bit", legacy.vec_docs_sql(self.conn))
         self.assertIn("layer TEXT PARTITION KEY", legacy.vec_docs_sql(self.conn))
         self.assertIn(f"float[{DIM}]", legacy.vec_docs_sql(self.conn))
         self.assertEqual(_kbindex.meta_get(self.conn, "schema_version"), "2")
@@ -622,7 +632,13 @@ def _fake_vec(path, cache, recompute=True):
 
 
 class BuilderMigrationTest(unittest.TestCase):
-    """build-kb-index.py migrates an old index by itself, without a model."""
+    """build-kb-index.py migrates an older index by itself, without a model.
+
+    The fake vectors have 8 dimensions, so the layout it builds and migrates
+    to is 3. Every test that starts from an older index runs from layout 1
+    (v0.41.0) and from layout 2 (commit 95fbfd4)."""
+
+    OLDER = {1: legacy.ensure_legacy_schema, 2: legacy.ensure_v2_schema}
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="kb-build-layout-"))
@@ -664,29 +680,47 @@ class BuilderMigrationTest(unittest.TestCase):
         self.calls.append(args)
         return [0.1] * 8 if self.backend_up else None
 
-    def _build(self, rebuild=False, legacy_schema=False):
-        """Run the builder; returns (stdout, stderr)."""
+    def _build(self, rebuild=False, older_layout=0):
+        """Run the builder; returns (stdout, stderr). ``older_layout`` makes
+        it create the index with the table of that layout (the builder's own
+        upsert then writes what that table takes)."""
         import _kbindex as kbi
         spec = importlib.util.spec_from_file_location(
             "build_kb_index", str(SCRIPTS_DIR / "build-kb-index.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         out, err = io.StringIO(), io.StringIO()
-        schema = (patch.object(kbi, "ensure_schema", legacy.ensure_legacy_schema)
-                  if legacy_schema else nullcontext())
+        schema = (patch.object(kbi, "ensure_schema", self.OLDER[older_layout])
+                  if older_layout else nullcontext())
         with schema, redirect_stdout(out), redirect_stderr(err):
             mod.main(rebuild=rebuild)
         return out.getvalue(), err.getvalue()
 
-    def _old_index(self) -> dict:
-        """Build the vault's index the way v0.41.0 laid it out."""
+    def _old_index(self, layout: int = 1) -> dict:
+        """Build the vault's index the way older code laid it out."""
         import _kbindex as kbi
-        self._build(rebuild=True, legacy_schema=True)
+        self._build(rebuild=True, older_layout=layout)
         conn = kbi.connect()
         try:
-            self.assertEqual(kbi.vec_layout(conn), 1, "fixture is not an old index")
+            self.assertEqual(kbi.vec_layout(conn), layout, "fixture is not an older index")
+            self.assertEqual(kbi.wanted_layout(conn), 3)
             self.assertEqual(conn.execute("SELECT count(*) FROM docs").fetchone()[0], 7)
             return _snapshot(conn)
+        finally:
+            conn.close()
+
+    def _bits_follow_the_floats(self) -> int:
+        """How many vectors the index holds, after checking that each has the
+        bits of its float vector and sits under the layer of its document."""
+        import _kbindex as kbi
+        conn = kbi.connect()
+        try:
+            total, agree = conn.execute(
+                "SELECT count(*), sum(embedding_bit = vec_quantize_binary(embedding)) "
+                "FROM vec_docs").fetchone()
+            self.assertEqual(agree, total)
+            self.assertEqual(kbi.misfiled_vectors(conn), [])
+            return total
         finally:
             conn.close()
 
@@ -698,66 +732,84 @@ class BuilderMigrationTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_a_new_build_is_layout_2(self):
+    def test_a_new_build_is_layout_3(self):
         self._build(rebuild=True)
         layout, snap = self._state()
-        self.assertEqual(layout, 2)
+        self.assertEqual(layout, 3)
         self.assertEqual(len(snap["docs"]), 7)
+        self.assertEqual(self._bits_follow_the_floats(), 7)
+        with closing(_kbindex.connect()) as conn:
+            self.assertEqual(_kbindex.meta_get(conn, "schema_version"), "3")
 
     def test_an_unchanged_vault_is_migrated_without_the_embed_backend(self):
-        before = self._old_index()
-        self.calls.clear()
-        self.backend_up = False
-        with patch.object(self.emb, "get_cached",
-                          side_effect=AssertionError("no vector may be recomputed")):
-            out, err = self._build()
-        self.assertEqual(self.calls, [], "the migration asked the embed backend")
-        layout, after = self._state()
-        self.assertEqual(layout, 2)
-        self.assertEqual(after, before)
-        self.assertIn("7 vectoren", out + err)
-        self.assertIn("0 (re)indexed", out)
+        for source in (1, 2):
+            with self.subTest(source=source):
+                before = self._old_index(source)
+                self.calls.clear()
+                self.backend_up = False
+                with patch.object(self.emb, "get_cached",
+                                  side_effect=AssertionError("no vector may be recomputed")):
+                    out, err = self._build()
+                self.backend_up = True
+                self.assertEqual(self.calls, [], "the migration asked the embed backend")
+                layout, after = self._state()
+                self.assertEqual(layout, 3)
+                self.assertEqual(after, before)
+                self.assertEqual(self._bits_follow_the_floats(), 7)
+                self.assertIn(f"van indeling {source} naar 3", out + err)
+                self.assertIn("7 vectoren", out + err)
+                self.assertIn("0 (re)indexed", out)
 
     def test_the_second_build_has_nothing_left_to_migrate(self):
-        self._old_index()
-        self._build()
-        out, err = self._build()
-        self.assertNotIn("vectoren", out + err)
-        self.assertIn("0 (re)indexed", out)
-        self.assertEqual(self._state()[0], 2)
+        for source in (1, 2):
+            with self.subTest(source=source):
+                self._old_index(source)
+                self._build()
+                out, err = self._build()
+                self.assertNotIn("vectoren", out + err)
+                self.assertIn("0 (re)indexed", out)
+                self.assertEqual(self._state()[0], 3)
 
     def test_a_changed_vault_is_migrated_and_then_updated(self):
-        before = self._old_index()
-        (self.vault / "02-wiki" / "alpha.md").write_text(
-            "---\ntitle: Alpha\n---\n\nalpha body, rewritten.", encoding="utf-8")
-        out, _err = self._build()
-        layout, after = self._state()
-        self.assertEqual(layout, 2)
-        self.assertIn("1 (re)indexed", out)
-        self.assertEqual(len(after["docs"]), len(before["docs"]))
-        self.assertEqual(after["vector_rows"], 7)
-        with closing(_kbindex.connect()) as conn:
-            stored = dict(conn.execute("SELECT doc_id, layer FROM vec_docs").fetchall())
-        self.assertEqual(set(stored.values()), {"wiki", "memory"})
+        for source in (1, 2):
+            with self.subTest(source=source):
+                before = self._old_index(source)
+                (self.vault / "02-wiki" / "alpha.md").write_text(
+                    f"---\ntitle: Alpha\n---\n\nalpha body, rewritten ({source}).",
+                    encoding="utf-8")
+                out, _err = self._build()
+                layout, after = self._state()
+                self.assertEqual(layout, 3)
+                self.assertIn("1 (re)indexed", out)
+                self.assertEqual(len(after["docs"]), len(before["docs"]))
+                self.assertEqual(after["vector_rows"], 7)
+                self.assertEqual(self._bits_follow_the_floats(), 7)
+                with closing(_kbindex.connect()) as conn:
+                    stored = dict(conn.execute(
+                        "SELECT doc_id, layer FROM vec_docs").fetchall())
+                self.assertEqual(set(stored.values()), {"wiki", "memory"})
 
     def test_a_changed_vault_with_the_backend_down_is_still_migrated(self):
         """The migration does not wait for the embed probe: an index that is
         kept is migrated even when the rest of the run cannot go on."""
-        before = self._old_index()
-        (self.vault / "02-wiki" / "alpha.md").write_text(
-            "---\ntitle: Alpha\n---\n\nalpha body, rewritten.", encoding="utf-8")
-        self.backend_up = False
-        self._build()
-        layout, after = self._state()
-        self.assertEqual(layout, 2)
-        self.assertEqual(after, before)
+        for source in (1, 2):
+            with self.subTest(source=source):
+                self.backend_up = True
+                before = self._old_index(source)
+                (self.vault / "02-wiki" / "alpha.md").write_text(
+                    f"---\ntitle: Alpha\n---\n\nalpha body, rewritten ({source}).",
+                    encoding="utf-8")
+                self.backend_up = False
+                self._build()
+                layout, after = self._state()
+                self.assertEqual(layout, 3)
+                self.assertEqual(after, before)
 
-    def test_a_vector_that_older_code_misfiled_is_put_back_by_the_next_build(self):
-        """Nothing else would: the document's hash matches, so the builder
-        skips it, and a layout 2 index has nothing left to migrate."""
+    def _misfile_alpha(self):
+        """Rewrite alpha.md the way v0.41.0 would, same content and hash: on a
+        layout 2 table its vector lands outside every layer."""
         import struct
         import _kbindex as kbi
-        self._build(rebuild=True)
         conn = kbi.connect()
         try:
             doc_id, path, layer, status, fhash, title, created = conn.execute(
@@ -772,22 +824,84 @@ class BuilderMigrationTest(unittest.TestCase):
             self.assertEqual(kbi.misfiled_vectors(conn), [(doc_id, "wiki")])
         finally:
             conn.close()
+
+    def test_a_vector_that_older_code_misfiled_is_filed_by_the_migration(self):
+        """v0.41.0 wrote into a layout 2 index without the layer. Nothing but
+        an index run would put that right: the document's hash matches, so
+        the builder skips it. The run that migrates the index to layout 3
+        files every vector under the layer of its document."""
+        import _kbindex as kbi
+        before = self._old_index(2)
+        self._misfile_alpha()
         self.calls.clear()
         self.backend_up = False
         out, err = self._build()
-        self.assertEqual(self.calls, [], "the repair asked the embed backend")
-        self.assertIn("1 vector(en)", err)
+        self.assertEqual(self.calls, [], "the migration asked the embed backend")
         self.assertIn("0 (re)indexed", out)
-        conn = kbi.connect()
-        try:
-            self.assertEqual(kbi.misfiled_vectors(conn), [])
+        layout, after = self._state()
+        self.assertEqual(layout, 3)
+        self.assertEqual(after["vectors"], before["vectors"])
+        self.assertEqual(self._bits_follow_the_floats(), 7)
+        with closing(kbi.connect()) as conn:
             self.assertEqual(
                 dict(conn.execute("SELECT doc_id, layer FROM vec_docs").fetchall()),
                 dict(conn.execute("SELECT doc_id, layer FROM docs").fetchall()))
-        finally:
-            conn.close()
         out, err = self._build()
         self.assertNotIn("vector", out + err, "a second build has nothing to repair")
+
+    def test_a_misfiled_vector_is_put_back_when_the_migration_fails(self):
+        """A migration that keeps failing must not keep such a document
+        hidden from the prompt hook: the repair of layout 2 runs instead."""
+        import _kbindex as kbi
+        self._old_index(2)
+        self._misfile_alpha()
+        with patch.object(kbi, "migrate_vec_layout",
+                          side_effect=sqlite3.OperationalError("disk I/O error")):
+            out, err = self._build()
+        self.assertIn("disk I/O error", err)
+        self.assertIn("1 vector(en)", err)
+        self.assertIn("0 (re)indexed", out)
+        with closing(kbi.connect()) as conn:
+            self.assertEqual(kbi.vec_layout(conn), 2)
+            self.assertEqual(kbi.misfiled_vectors(conn), [])
+
+    def test_older_code_cannot_write_into_the_index_and_the_next_build_catches_up(self):
+        """The builder of v0.41.0 or of commit 95fbfd4 on a layout 3 index
+        (a rollback of the tooling, an older checkout on the same vault): its
+        first changed document is refused by sqlite-vec, the run stops, and
+        what it had not committed is gone with its connection. So there is
+        nothing to repair; the index is merely behind until the new builder
+        runs again."""
+        import _kbindex as kbi
+        self._build(rebuild=True)
+        before = self._state()
+        (self.vault / "02-wiki" / "alpha.md").write_text(
+            "---\ntitle: Alpha\n---\n\nalpha body, rewritten.", encoding="utf-8")
+        (self.vault / "02-wiki" / "delta.md").write_text(
+            "---\ntitle: Delta\n---\n\ndelta body.", encoding="utf-8")
+        real_connect = kbi.connect
+        for name, upsert in (("v0.41.0", legacy.legacy_upsert), ("95fbfd4", legacy.v2_upsert)):
+            with self.subTest(writer=name):
+                opened = []
+
+                def connect(*args, **kwargs):
+                    opened.append(real_connect(*args, **kwargs))
+                    return opened[-1]
+
+                with patch.object(kbi, "upsert", upsert), patch.object(kbi, "connect", connect):
+                    with self.assertRaises(sqlite3.OperationalError) as raised:
+                        self._build()
+                self.assertIn("embedding_bit", str(raised.exception))
+                for conn in opened:
+                    conn.close()  # the end of that process: nothing was committed
+                self.assertEqual(self._state(), before)
+        out, err = self._build()
+        self.assertIn("2 (re)indexed", out)
+        self.assertNotIn("vector", out + err, "nothing was left to repair")
+        layout, after = self._state()
+        self.assertEqual(layout, 3)
+        self.assertEqual(len(after["docs"]), 8)
+        self.assertEqual(self._bits_follow_the_floats(), 8)
 
     def test_an_index_of_another_model_is_rebuilt_not_migrated(self):
         self._old_index()
@@ -799,7 +913,7 @@ class BuilderMigrationTest(unittest.TestCase):
                 self._build()
             layout, snap = self._state()
         migrate.assert_not_called()
-        self.assertEqual(layout, 2)
+        self.assertEqual(layout, 3)
         self.assertIn(("embed_id", "ollama:other"), snap["meta"])
 
     def test_an_index_without_normalised_vectors_is_rebuilt_not_migrated(self):
@@ -813,21 +927,24 @@ class BuilderMigrationTest(unittest.TestCase):
             self._build()
         migrate.assert_not_called()
         layout, snap = self._state()
-        self.assertEqual(layout, 2)
+        self.assertEqual(layout, 3)
         self.assertIn(("unit_norm", "1"), snap["meta"])
         self.assertEqual(len(snap["docs"]), 7)
 
     def test_a_failed_migration_leaves_a_working_old_index(self):
-        before = self._old_index()
         import _kbindex as kbi
-        with patch.object(kbi, "migrate_vec_layout",
-                          side_effect=sqlite3.OperationalError("database is locked")):
-            out, err = self._build()
-        layout, after = self._state()
-        self.assertEqual(layout, 1)
-        self.assertEqual(after, before)
-        self.assertIn("database is locked", err)
-        self.assertIn("0 (re)indexed", out, "the run must go on after a failed migration")
+        for source in (1, 2):
+            with self.subTest(source=source):
+                before = self._old_index(source)
+                with patch.object(kbi, "migrate_vec_layout",
+                                  side_effect=sqlite3.OperationalError("database is locked")):
+                    out, err = self._build()
+                layout, after = self._state()
+                self.assertEqual(layout, source)
+                self.assertEqual(after, before)
+                self.assertIn("database is locked", err)
+                self.assertIn("0 (re)indexed", out,
+                              "the run must go on after a failed migration")
 
     def test_a_large_log_left_behind_is_emptied_by_the_next_build(self):
         """A migration whose log could not be emptied, or a writer that was
@@ -865,7 +982,7 @@ class BuilderMigrationTest(unittest.TestCase):
             out, err = self._build()
         self.assertIn("database is locked", err)
         self.assertIn("0 (re)indexed", out)
-        self.assertEqual(self._state()[0], 2)
+        self.assertEqual(self._state()[0], 3)
 
 
 class OtherReadersTest(unittest.TestCase):
