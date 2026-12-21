@@ -88,7 +88,8 @@ class KbRetrieveMemoryTest(unittest.TestCase):
         sys.path.insert(0, str(SCRIPTS_DIR))
         import _embeddings as emb
         captured = []
-        orig_http = emb._http_json
+        orig_http, orig_resident = emb._http_json, emb.is_resident
+        emb.is_resident = lambda timeout=0.5: None  # never asks a real Ollama
         emb._http_json = (lambda url, payload, headers, timeout:
                           captured.append(payload) or {"embedding": [0.1, 0.2, 0.3]})
         orig_stdin = sys.stdin
@@ -102,7 +103,7 @@ class KbRetrieveMemoryTest(unittest.TestCase):
                 except SystemExit:
                     pass
         finally:
-            emb._http_json = orig_http
+            emb._http_json, emb.is_resident = orig_http, orig_resident
             sys.stdin = orig_stdin
             for k, v in saved.items():
                 if v is None:

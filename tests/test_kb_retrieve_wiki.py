@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
@@ -35,6 +35,10 @@ class WikiBlockTest(unittest.TestCase):
         import _embeddings as emb
         from _vaultpath import vault_root
         self.emb, self.vault_root = emb, vault_root
+        # Residency "cannot tell": main() never asks a real Ollama.
+        resident = patch.object(emb, "is_resident", return_value=None)
+        resident.start()
+        self.addCleanup(resident.stop)
         # fake emb: één wiki-kandidaat in de cache, embed geeft qvec
         self._orig = (
             emb.load_cache,
@@ -93,8 +97,7 @@ class WikiBlockTest(unittest.TestCase):
         self.emb.warm_async = Mock()
         prompt = "een relevante vraag over het artikel"
 
-        # Residency "cannot tell": the test never asks a real Ollama.
-        with self._prompt_env(), patch.object(self.emb, "is_resident", return_value=None):
+        with self._prompt_env():
             with patch.object(
                 sys,
                 "stdin",
@@ -102,7 +105,8 @@ class WikiBlockTest(unittest.TestCase):
             ):
                 self.m.main()
 
-        self.emb.embed.assert_called_once_with(prompt, timeout=2.0, kind="query")
+        self.emb.embed.assert_called_once_with(prompt, timeout=ANY, kind="query")
+        self.assertLessEqual(self.emb.embed.call_args.kwargs["timeout"], 2.0)
         # Not the 60 s default: a model that was killed still reads as loaded,
         # so this miss is the only sign that somebody has to load it.
         self.emb.warm_async.assert_called_once_with(min_interval=self.m._REWARM_INTERVAL)

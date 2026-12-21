@@ -585,8 +585,12 @@ class HookSingleScanTest(VaultCase):
         self._embed = patch.object(
             self.emb, "embed", lambda text, timeout=20.0, kind="": list(QUERY))
         self._embed.start()
+        # Residency "cannot tell": main() never asks a real Ollama.
+        self._resident = patch.object(self.emb, "is_resident", return_value=None)
+        self._resident.start()
 
     def tearDown(self):
+        self._resident.stop()
         self._embed.stop()
         super().tearDown()
 

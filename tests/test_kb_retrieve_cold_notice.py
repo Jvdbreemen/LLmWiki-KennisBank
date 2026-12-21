@@ -200,6 +200,21 @@ class ColdModelTest(unittest.TestCase):
         self.emb = Old()
         self.assertEqual(self.run_embed(), [2.0])
 
+    def test_the_time_of_the_check_counts(self):
+        def slow(timeout=0.5):
+            self.now += 0.3
+            return True
+        self.emb.is_resident = slow
+        self.run_embed()
+        self.assertEqual(self.log, [("embed", 1.7)])
+
+    def test_an_exhausted_budget_asks_nothing(self):
+        def slow(timeout=0.5):
+            self.now += 2.0
+        self.emb.is_resident = slow
+        self.assertIsNone(self.run_embed())
+        self.assertEqual(self.log, [])
+
     def test_a_failing_check_never_breaks_the_prompt(self):
         def broken(timeout=0.5):
             raise RuntimeError("broken")

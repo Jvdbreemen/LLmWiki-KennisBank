@@ -587,6 +587,39 @@ class MisfiledVectorTest(unittest.TestCase):
             old.close()
             empty.close()
 
+    def test_a_document_moved_before_the_write_lock_keeps_its_new_layer(self):
+        """Another builder may move a document between the check and the lock."""
+        tmp = Path(tempfile.mkdtemp(prefix="kb-misfiled-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        conn = _kbindex.connect(tmp / "kb-index.db")
+        self.addCleanup(conn.close)
+        _kbindex.ensure_schema(conn, dim=DIM, embed_id=EMBED_ID)
+        _fill(conn, _kbindex.upsert)
+        doc_id = legacy.legacy_upsert(conn, path="x.md", layer="wiki", status="current",
+                                      body="x", vector=_vector(60), file_hash="x")
+        conn.commit()
+        check, calls = _kbindex.misfiled_vectors, []
+
+        def moved_after_the_first_check(c):
+            rows = check(c)
+            calls.append(rows)
+            if len(calls) == 1:
+                other = _kbindex.connect(tmp / "kb-index.db")
+                try:
+                    _kbindex.upsert(other, path="x.md", layer="memory", status="current",
+                                    body="x", vector=_vector(61), file_hash="x2")
+                    other.commit()
+                finally:
+                    other.close()
+            return rows
+
+        with patch.object(_kbindex, "misfiled_vectors", moved_after_the_first_check):
+            moved = _kbindex.repair_vec_layers(conn)
+        self.assertEqual(calls[0], [(doc_id, "wiki")])
+        self.assertIn(doc_id, _layer_ids(conn, "memory"))
+        self.assertEqual(moved, 0)
+        self.assertFalse(conn.in_transaction)
+
     def test_a_failure_halfway_changes_nothing(self):
         class Failing(sqlite3.Connection):
             inserts = 0

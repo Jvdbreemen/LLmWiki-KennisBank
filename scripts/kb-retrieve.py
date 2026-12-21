@@ -385,7 +385,7 @@ def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
     import time
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
-    end, left = clock() + timeout, timeout
+    end = clock() + timeout
     try:
         if emb.is_resident(timeout=0.1) is False:
             if not _warm_already_running(emb):
@@ -400,10 +400,10 @@ def _embed_within_budget(emb, prompt, timeout, clock=None, sleep=None):
                         return None
                 else:
                     return None
-                left = max(end - clock(), _COLD_POLL)
     except Exception:
         pass
-    return emb.embed_query(prompt, timeout=left)
+    left = end - clock()
+    return emb.embed_query(prompt, timeout=left) if left > 0 else None
 
 
 def main() -> None:

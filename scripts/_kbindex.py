@@ -699,13 +699,14 @@ def repair_vec_layers(conn: sqlite3.Connection) -> int:
     and put back, byte for byte, in one transaction: all of them or none. On
     layout 3 its bits are derived again from the same float vector.
     """
-    rows = misfiled_vectors(conn)
-    if not rows:
+    if not misfiled_vectors(conn):
         return 0
-    layout = vec_layout(conn)
     conn.commit()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        # Again under the write lock: another builder may have moved a document
+        # or migrated the table since the check above.
+        rows, layout = misfiled_vectors(conn), vec_layout(conn)
         for doc_id, layer in rows:
             blob = bytes(conn.execute(
                 "SELECT embedding FROM vec_docs WHERE doc_id = ?", (doc_id,)).fetchone()[0])
