@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **What leaves the machine** is what already did for Claude Code sessions: `wiki-distill.py` sends the text of the
   session (at most 40,000 characters, sampled from a longer one) to the model that is configured, and only with
   `--with-omp`. `nightly-dream.py` lets only a model on this machine read OMP sessions, unless it runs with
-  `--cloud-omp`; Ollama on another host and Ollama's own cloud models count as elsewhere. The text is not redacted first.
+  `--cloud-omp`; Ollama on another host, Ollama's own cloud models and an embedder elsewhere count as
+  off this machine. The text is not redacted first.
   Tests: `tests/test_omp_sessions.py`; it needs no OMP, no model and no network.
 
 - **`scripts/sweep-chain.py` repeats the memory sweep until the transcript backlog is empty.** One run stops on its own

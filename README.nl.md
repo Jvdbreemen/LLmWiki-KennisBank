@@ -1074,7 +1074,7 @@ De stopvlag werkt met opzet tussen runs en onderbreekt een lopende sweep nooit. 
 
 De ketting wacht in plaats van te duwen: hij zit een elders gestarte sweep uit (de sessiestart-hook start er ook een, wat een gemiste beurt is en geen fout) en houdt zich in onder `MIN_FREE_GB` vrij geheugen. Hij schrijft een regel per run naar `~/KennisBank/.claude/sweep-chain.log`.
 
-Elke run krijgt een uur (`KB_SWEEP_TIME_BUDGET` gaat daarboven) en slaat het onderhoud over; de ketting doet het onderhoud één keer, na de laatste sweep, tenzij je haar hebt gestopt. Houd het budget ruim onder de lease van de sweep (`LEASE_MAX_SEC`, 14400 s): een run die zijn lease overleeft ververst die niet meer, en dan kan er een tweede sweep naast starten.
+Elke run krijgt een uur (`KB_SWEEP_TIME_BUDGET` gaat daarboven) en slaat het onderhoud over; de ketting doet het onderhoud één keer, na de laatste sweep, tenzij je haar hebt gestopt. De ketting begrenst dat budget op de helft van de lease van de sweep (`LEASE_MAX_SEC`, 14400 s): een run die zijn lease overleeft ververst die niet meer, en dan kan er een tweede sweep naast starten.
 
 ## Je retrieval meten
 

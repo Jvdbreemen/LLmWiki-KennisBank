@@ -93,11 +93,21 @@ def count_pending_distill(vault: Path) -> int:
 
 def ollama_is_here() -> bool:
     """False when the "local" pass would send text off this machine: Ollama on
-    another host, or an Ollama cloud model, which the local server passes on."""
+    another host, an Ollama cloud model, which the local server passes on, or an
+    embedder elsewhere, which gets the titles for the similarity check."""
     import _embeddings
     import _llm
-    return (_embeddings.is_local_endpoint(_llm._endpoint("ollama"))
+    embedder, _, embed_endpoint, _ = _embeddings._resolve()
+    return (embedder in _embeddings.LOCAL_ONLY_PROVIDERS and _embeddings.is_local_endpoint(embed_endpoint)
+            and _embeddings.is_local_endpoint(_llm._endpoint("ollama"))
             and not _llm.model_for("ollama").lower().endswith("cloud"))
+
+
+def without_proxy() -> dict:
+    """Env that keeps requests to this machine away from a configured proxy."""
+    name = "NO_PROXY" if os.name == "nt" else "no_proxy"
+    known = os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""
+    return {name: ",".join(filter(None, [known, "localhost", "127.0.0.1", "::1"]))}
 
 
 # ---------------------------------------------------------------- the night
@@ -187,11 +197,11 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
         l_end, c_end = windows(deadline)
         local_omp = a.cloud_omp or (local_here() and not (a.local_model or "").lower().endswith("cloud"))
         if not local_omp:
-            rep["notes"].append("Ollama is not on this machine: OMP sessions left out (--cloud-omp includes them)")
+            rep["notes"].append("the local pass would send text off this machine: OMP sessions left out (--cloud-omp includes them)")
         left = pending_distill(vault)
         if left != 0 and secs(l_end) > 60:
             rc, out = runner(vault, "wiki-distill.py", ["--pending", *(["--with-omp"] if local_omp else []), "--minutes", f"{secs(l_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
-                             local_env, secs(l_end) + 600)
+                             {**local_env, **(without_proxy() if local_omp and not a.cloud_omp else {})}, secs(l_end) + 600)
             rep["phases"]["wiki_local"] = f"rc={rc}: {out.strip().splitlines()[-1][:160] if out.strip() else ''}"
             say(f"nightly-dream: wiki local rc={rc}")
             left = pending_distill(vault)

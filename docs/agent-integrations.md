@@ -370,8 +370,8 @@ and sends it to the configured model: at most 40,000 characters, sampled from
 the start, middle and end of a longer session. The text is not redacted.
 `wiki-distill.py` reads OMP sessions only with `--with-omp`. `nightly-dream.py`
 leaves them to a model on this machine: without `--cloud-omp` the cloud pass skips
-them, and so does the local pass when Ollama runs on another host or uses a cloud
-model.
+them, and so does the local pass when Ollama runs on another host, uses a cloud
+model, or when the embedder is not on this machine.
 
 A session that you continue later becomes pending again. A session with less
 than 4000 characters of text is marked as done without an article. The memory

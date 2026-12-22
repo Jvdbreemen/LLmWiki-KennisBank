@@ -413,7 +413,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="extract and report; write nothing, mark nothing")
     a = ap.parse_args(argv)
     vault = vault_root()
-    stems = a.stems
+    stems, unchecked = a.stems, False
     if stems and not a.with_omp and any(s.startswith("omp:") for s in stems):
         ap.error("an OMP session needs --with-omp: its unredacted text goes to the configured model")
     if a.pending:
@@ -421,7 +421,7 @@ def main(argv=None) -> int:
         if rc not in (0, 3):   # 3: OMP could not be checked, the archive is listed
             print("wiki-distill: cannot list pending transcripts", file=sys.stderr)
             return 1
-        stems = list(reversed(out.split()))
+        stems, unchecked = list(reversed(out.split())), rc == 3
     deadline = None
     if a.minutes:
         deadline = dt.datetime.now() + dt.timedelta(minutes=a.minutes)
@@ -432,6 +432,9 @@ def main(argv=None) -> int:
             deadline += dt.timedelta(days=1)
     out = distill(vault, stems, deadline, a.max_articles, a.dry_run)
     print(f"wiki-distill: {out['new']} new, {out['updated']} updated, {len(out['marked'])} marked, {len(out['reverted'])} reverted")
+    if unchecked:
+        print("wiki-distill: OMP could not say which sessions are closed; they stay pending", file=sys.stderr)
+        return 3
     return 0
 
 

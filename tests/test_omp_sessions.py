@@ -239,8 +239,11 @@ class ImportTest(Base):
         path, = self.found()
         before = path.read_bytes()
         self.write(records() + [msg("n", "d", "user", "More.")])
+        other = path.with_suffix(".tmp")   # of an import that runs beside this one
+        other.write_text("x", encoding="utf-8")
         with mock.patch.object(imp.os, "replace", side_effect=OSError("cut off")):
             self.run_import()
+        self.assertEqual(sorted(p.name for p in self.stubs.glob("*.tmp")), [other.name])
         self.assertEqual((self.found(), path.read_bytes()), ([path], before))
 
     def test_an_unchanged_session_is_not_read_again(self):
@@ -397,6 +400,14 @@ class DistilTest(Base):
                 wiki.main(["--stems", self.key])
             distill.assert_not_called()
             self.assertEqual(wiki.main(["--stems", self.key, "--with-omp"]), 0)
+
+    def test_an_unchecked_omp_queue_is_not_a_success(self):
+        nothing = {"new": 0, "updated": 0, "marked": [], "reverted": []}
+        with mock.patch.object(wiki, "distill", return_value=nothing) as distill, \
+                mock.patch.object(wiki, "run_py", return_value=(3, "2026-01-01-p-aaaa1111\n")), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wiki.main(["--pending", "--with-omp"]), 3)
+        self.assertEqual(distill.call_args[0][1], ["2026-01-01-p-aaaa1111"])
 
     def test_a_changed_file_stays_pending(self):
         self.write(records()[:3])

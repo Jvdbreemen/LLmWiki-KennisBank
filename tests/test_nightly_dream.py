@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -117,8 +118,19 @@ class NightTest(unittest.TestCase):
         for env, here in (({"KB_LLM_ENDPOINT": "http://localhost:11434", "KB_LLM_MODEL": "m"}, True),
                           ({"KB_LLM_ENDPOINT": "http://192.0.2.7:11434", "KB_LLM_MODEL": "m"}, False),
                           ({"KB_LLM_ENDPOINT": "http://localhost:11434", "KB_LLM_MODEL": "m:cloud"}, False)):
-            with mock.patch.dict(os.environ, env):
+            with mock.patch.dict(os.environ, {"KB_EMBED_PROVIDER": "ollama", "KB_EMBED_ENDPOINT": "http://localhost:11434", **env}):
                 self.assertEqual(N.ollama_is_here(), here)
+                os.environ["KB_EMBED_PROVIDER"] = "voyage"
+                self.assertFalse(N.ollama_is_here())
+
+    def test_a_proxy_does_not_get_the_local_requests(self):
+        f = Fake()
+        f.run(args())
+        env = [c[2] for c in f.calls if c[0] == "wiki-distill.py"][0]
+        name = "NO_PROXY" if os.name == "nt" else "no_proxy"
+        with mock.patch.dict(os.environ, {"http_proxy": "http://192.0.2.1:3128", name: env[name]}):
+            self.assertTrue(urllib.request.proxy_bypass("localhost"))
+            self.assertTrue(urllib.request.proxy_bypass("127.0.0.1"))
 
     def test_a_queue_that_could_not_be_listed_makes_the_night_partial(self):
         f = Fake(distill_pending=-1, local_wiki_clears=False)

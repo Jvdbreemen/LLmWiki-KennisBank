@@ -188,6 +188,13 @@ class SweepChainTest(unittest.TestCase):
         self.assertLess(int(seen[0][1]["KB_SWEEP_TIME_BUDGET"]), chain._sweepstate().LEASE_MAX_SEC)
         self.assertEqual(seen[1][0], ["--maintenance-only"])
 
+    def test_a_budget_cannot_outlive_the_lease(self):
+        half = chain._sweepstate().LEASE_MAX_SEC // 2
+        for given, used in (("600", 600), ("0", chain.RUN_BUDGET_SEC), ("-5", chain.RUN_BUDGET_SEC),
+                            ("999999", half), ("1h", chain.RUN_BUDGET_SEC)):
+            with mock.patch.dict(os.environ, {"KB_SWEEP_TIME_BUDGET": given}):
+                self.assertEqual(chain.run_budget(), used)
+
     def test_the_sweeps_own_count_decides_and_not_the_queue(self):
         """Three done while three new ones arrive is progress, not an empty run."""
         done = []

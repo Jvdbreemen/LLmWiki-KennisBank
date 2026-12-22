@@ -369,11 +369,11 @@ def import_omp(root: Path, out_dir: Path, args) -> int:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 # Beside the target and then in its place: an import that is cut off
                 # must not leave half a stub where someone wrote notes.
-                part = target.with_suffix(".tmp")
+                part = target.with_suffix(f".{os.getpid()}.tmp")   # an import by hand can run beside the nightly one
                 part.write_text(render_omp_frontmatter(meta, fingerprint, imported_at) + body, encoding="utf-8")
                 os.replace(part, target)
         except (OSError, IndexError) as e:
-            target.with_suffix(".tmp").unlink(missing_ok=True)
+            target.with_suffix(f".{os.getpid()}.tmp").unlink(missing_ok=True)
             summary["errors"] += 1
             summary["errors_detail"].append({"path": str(target), "stage": "write", "error": str(e)})
             continue

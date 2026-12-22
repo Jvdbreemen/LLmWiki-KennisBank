@@ -193,11 +193,21 @@ def _memory_sweep(*args: str, **env: str) -> "tuple[int, str]":
     return proc.returncode, lines[-1] if lines else "no output"
 
 
+def run_budget() -> int:
+    """KB_SWEEP_TIME_BUDGET, kept to at most half the lease so the last transcript
+    still fits in it. Without a usable value (0 means no limit there): an hour."""
+    try:
+        wanted = int(os.environ.get("KB_SWEEP_TIME_BUDGET", ""))
+    except ValueError:
+        wanted = 0
+    return min(wanted, _sweepstate().LEASE_MAX_SEC // 2) if wanted > 0 else RUN_BUDGET_SEC
+
+
 def run_sweep() -> "tuple[int, str]":
     """Run one sweep without maintenance. Returns its status and last line."""
     return _memory_sweep(
         "--max", str(MAX_PER_RUN), KB_SWEEP_SKIP_MAINTENANCE="1",
-        KB_SWEEP_TIME_BUDGET=os.environ.get("KB_SWEEP_TIME_BUDGET") or str(RUN_BUDGET_SEC))
+        KB_SWEEP_TIME_BUDGET=str(run_budget()))
 
 
 def run_maintenance() -> "tuple[int, str]":
