@@ -302,6 +302,7 @@ def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=
             continue
         if budget["left"] <= 0:
             res["skipped"].append(f"{slug} (article budget)")
+            res["over_budget"] = True
             continue
         hit = sim(vault, f"{art['title']}. {art.get('definitie', '')}")
         if hit.get("above_threshold") and hit.get("path"):
@@ -332,6 +333,9 @@ def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=
     if not dry_run:
         for s in res["new"] + res["updated"]:
             run_py(vault, "kb-normalize.py", str(wiki / f"{s}.md"), timeout=60)
+    if res.get("over_budget"):      # not marked: the next run offers the rest again
+        res["note"] = "article limit reached; transcript stays pending"
+        return res
     res["ok"] = True
     res["prov"] = prov
     return res
@@ -345,6 +349,9 @@ def distill(vault: Path, stems: list[str], deadline: dt.datetime | None = None, 
     for stem in stems:
         if deadline and dt.datetime.now() >= deadline:
             say(f"wiki-distill: deadline reached, {len(stems) - len(results)} transcripts stay pending")
+            break
+        if budget["left"] <= 0:
+            say(f"wiki-distill: article limit reached, {len(stems) - len(results)} transcripts stay pending")
             break
         t0 = time.time()
         try:

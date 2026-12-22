@@ -4,8 +4,8 @@
 One sweep run stops on its own budget and leaves the rest pending. That is
 deliberate, because the sweep shares a GPU with the embedding model that serves
 the recall hot path. It also means a backlog only disappears by repeating the
-run, and nothing else in this repository does that. On 2026-09-09 a backlog of
-97 transcripts had stood still for 35 hours.
+run: nightly-dream.py does one pass per night, this goes on until nothing is
+left. Maintenance runs once, after the last sweep.
 
 Stopping: create ``<vault>/.claude/.sweep-stop``. The chain stops AFTER the run
 that is busy at that moment. A running sweep is never interrupted, because the
@@ -40,18 +40,15 @@ from _vaultpath import vault_root  # noqa: E402
 #: chain stops. Running out of work or the stop flag are the intended exits.
 MAX_RUNS = 40
 
-#: Transcripts per sweep run. This is the knob that matters, not the time
-#: budget. Measured: capture costs ~300 s per transcript, but the maintenance
-#: tail after the loop costs ~3300 s PER RUN and does not depend on how many
-#: transcripts the run handled. Cost per transcript is therefore 300 + 3300/N,
-#: measured at 580 s for N=10 and 277 s for N=40. Raising KB_SWEEP_TIME_BUDGET
-#: on its own changed nothing, because --max bound first (processed 10 with
-#: budget_reached False).
-#:
-#: The ceiling on N is the lease, not the return: _sweepstate.LEASE_MAX_SEC is
-#: 14400 s, and a run that outlives it stops refreshing, after which a second
-#: sweep can start beside it. Capture of 40 * 300 s plus the tail stays under.
+#: Transcripts offered to one sweep run. The time budget below usually ends a run
+#: first; whatever is left is offered to the next one.
 MAX_PER_RUN = 40
+
+#: Seconds one run may spend before it stops starting transcripts, unless the
+#: caller set KB_SWEEP_TIME_BUDGET. Well below _sweepstate.LEASE_MAX_SEC: a run
+#: that outlives its lease stops refreshing it, and a second sweep can start
+#: beside it.
+RUN_BUDGET_SEC = 3600
 
 #: A run that processed nothing while it DID hold the lock points at something
 #: structural: the model is gone, capture is off, or one transcript throws the
@@ -182,17 +179,42 @@ def wait_until_false(condition, reason: str, max_sec: float,
     return True
 
 
-def run_sweep() -> "tuple[int, str]":
-    """Run one sweep. Returns its exit status and the last line it printed."""
+def _memory_sweep(*args: str, **env: str) -> "tuple[int, str]":
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS / "memory-sweep.py"),
-         "--max", str(MAX_PER_RUN)],
-        capture_output=True, text=True)
+        [sys.executable, str(SCRIPTS / "memory-sweep.py"), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", **env})
     lines = (proc.stdout or "").strip().splitlines()
     return proc.returncode, lines[-1] if lines else "no output"
 
 
+def run_sweep() -> "tuple[int, str]":
+    """Run one sweep without maintenance. Returns its status and last line."""
+    return _memory_sweep(
+        "--max", str(MAX_PER_RUN), KB_SWEEP_SKIP_MAINTENANCE="1",
+        KB_SWEEP_TIME_BUDGET=os.environ.get("KB_SWEEP_TIME_BUDGET") or str(RUN_BUDGET_SEC))
+
+
+def run_maintenance() -> "tuple[int, str]":
+    """Dedupe, supersede and cluster once, for everything the chain added."""
+    return _memory_sweep("--maintenance-only", KB_SWEEP_SKIP_MAINTENANCE="0")
+
+
 def main() -> int:
+    """Drain the backlog, then run maintenance once if anything was processed."""
+    progress = {"processed": 0}
+    status = drain(progress)
+    if progress["processed"] > 0:
+        if not wait_until_false(lock_busy, "the running sweep", max_sec=LOCK_MAX_WAIT_SEC):
+            log("maintenance skipped; the next regular sweep does it")
+            return status
+        rc, last = run_maintenance()
+        log(f"maintenance ended with status {rc} | {last}")
+        status = status or rc
+    return status
+
+
+def drain(progress: dict) -> int:
     vault = vault_root()
     if not vault.exists():
         print(f"vault not found: {vault}", file=sys.stderr)
@@ -236,6 +258,7 @@ def main() -> int:
 
         after = pending()
         done = before - after
+        progress["processed"] += max(done, 0)
         free = free_gb()
         log(f"run {run}: {done} processed in {duration}s, {after} still pending"
             f"{f', {free:.1f} GB free' if free is not None else ''} | {last}")

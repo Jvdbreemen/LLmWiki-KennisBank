@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -29,6 +30,8 @@ _spec.loader.exec_module(chain)
 #: memory-gate tests are about that function itself, so they put the real
 #: one back and feed it readings instead.
 _REAL_FREE_GB = chain.free_gb
+_REAL_RUN_SWEEP = chain.run_sweep
+_REAL_RUN_MAINTENANCE = chain.run_maintenance
 
 
 class SweepChainTest(unittest.TestCase):
@@ -43,6 +46,7 @@ class SweepChainTest(unittest.TestCase):
         self.runs = []
         self._results = [(0, "no sweep scripted")]
         self._patch("run_sweep", self._next_run)
+        self._patch("run_maintenance", lambda: (0, "no maintenance scripted"))
         self._patch("lock_busy", lambda: False)
         self._patch("MEMORY_SAMPLE_GAP_SEC", 0)
         self._patch("free_gb", lambda: None)
@@ -153,6 +157,35 @@ class SweepChainTest(unittest.TestCase):
         self.assertIn(chain.SKIP_MARKER, source,
                       "memory-sweep.py no longer prints this line, so the "
                       "chain now reads every missed turn as zero progress")
+
+    # --- maintenance once, after the last run -----------------------------
+
+    def test_maintenance_runs_once_and_only_after_progress(self):
+        calls = []
+        self._patch("run_maintenance", lambda: calls.append(len(self.runs)) or (0, "ok"))
+        self._sweeps((0, "a run"))
+        self._pending(9, 9, 6, 6, 0, 0)
+        self.assertEqual(chain.main(), 0)
+        self.assertEqual(calls, [2], "once, after both runs")
+
+        calls.clear()
+        self._pending(0)
+        self.assertEqual(chain.main(), 0)
+        self.assertEqual(calls, [])
+
+    def test_a_sweep_skips_maintenance_and_stays_inside_its_lease(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append((cmd[2:], kw["env"]))
+            return mock.Mock(returncode=0, stdout="ok")
+        with mock.patch.object(chain.subprocess, "run", run), \
+                mock.patch.dict(os.environ, {"KB_SWEEP_TIME_BUDGET": ""}):
+            _REAL_RUN_SWEEP()
+            _REAL_RUN_MAINTENANCE()
+        self.assertEqual(seen[0][1]["KB_SWEEP_SKIP_MAINTENANCE"], "1")
+        self.assertLess(int(seen[0][1]["KB_SWEEP_TIME_BUDGET"]), chain._sweepstate().LEASE_MAX_SEC)
+        self.assertEqual(seen[1][0], ["--maintenance-only"])
 
     # --- the stop flag ---------------------------------------------------
 

@@ -143,6 +143,23 @@ class LeaseTest(unittest.TestCase):
     def test_held_ids_are_returned(self):
         self.assertEqual(self.check(stdout='{"held": ["b"]}'), {"b"})
 
+    def test_every_id_is_asked_in_batches(self):
+        asked = []
+
+        def run(cmd, **kw):
+            self.assertEqual(cmd[1:5], ["session", "lease", "--json", "--"])
+            asked.append(cmd[5:])
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"held": [cmd[-1]], "unknown": []}))
+        ids = [f"s{i}" for i in range(100)]
+        with mock.patch.object(omp.shutil, "which", return_value="omp"), mock.patch.object(omp.subprocess, "run", run):
+            self.assertEqual(omp.live_session_ids(ids), {"s79", "s99"})
+        self.assertEqual(sum(asked, []), ids)
+
+    def test_a_timeout_is_a_failed_check(self):
+        with mock.patch.object(omp.shutil, "which", return_value="omp"), \
+                mock.patch.object(omp.subprocess, "run", side_effect=omp.subprocess.TimeoutExpired("omp", 20)):
+            self.assertIsNone(omp.live_session_ids(["a"]))
+
     def test_an_id_that_could_not_be_probed_counts_as_in_use(self):
         self.assertEqual(self.check(stdout='{"held": [], "unknown": ["a"]}'), {"a"})
 
@@ -157,6 +174,7 @@ class ImportTest(Base):
     def test_the_stub_holds_metadata_and_no_conversation(self):
         self.assertEqual(self.run_import(), 0)
         path, = self.found()
+        self.assertEqual(path.name, "raw-sessie-2026-10-21-omp-01a1feed0000.md")
         text = path.read_text(encoding="utf-8")
         meta = stub.read_frontmatter(path)
         self.assertEqual((meta["source_format"], meta["source_id"]), ("omp", SID))
@@ -182,6 +200,25 @@ class ImportTest(Base):
         self.write(records("adv-1"), nested / "__advisor.jsonl")
         self.run_import()
         self.assertEqual(len(self.found()), 1)
+
+    def test_a_file_that_changes_while_it_is_read_waits(self):
+        real = imp.parse_omp_session
+
+        def grow(path):
+            meta = real(path)
+            self.write(records() + [msg("e", "d", "assistant", "More.")])
+            return meta
+        with mock.patch.object(imp, "parse_omp_session", grow):
+            self.run_import()
+        self.assertEqual(self.found(), [])
+
+    def test_of_two_files_with_one_id_the_newest_counts(self):
+        other = self.store / "other" / "s.jsonl"
+        other.parent.mkdir()
+        self.write(records()[:3], other)
+        os.utime(other, (1, 1))
+        self.run_import()
+        self.assertEqual(Path(stub.read_frontmatter(self.found()[0])["source_path"]), self.session.resolve())
 
     def test_a_moved_session_stays_pending(self):
         self.run_import()
@@ -267,8 +304,15 @@ class DistilTest(Base):
     def test_a_changed_file_stays_pending(self):
         self.write(records()[:3])
         self.assertIsNone(self.text(set(), set()))
-        res = wiki.process_stem(self.vault, self.key, "2026-10-21", None, lambda m: None, None, None)
+        with mock.patch.object(omp, "live_session_ids", return_value=set()):
+            res = wiki.process_stem(self.vault, self.key, "2026-10-21", None, lambda m: None, None, None)
         self.assertFalse(res["ok"])
+
+    def test_the_summary_is_not_written_into_the_stub(self):
+        path, = self.found()
+        before = path.read_bytes()
+        wiki.enrich_stub(self.vault, {"prov": path.stem, "summary": "what was said", "new": ["x"], "updated": []})
+        self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":
