@@ -76,7 +76,43 @@ Geheugensystemen van leveranciers (Mem0, Zep, Letta, Cognee) zijn krachtig maar 
 
 De ontwerpvoorkeur is overal dezelfde: **deterministisch waar mogelijk, LLM alleen waar het oordeelsvermogen toevoegt, fail-open overal**. Een dood model blokkeert nooit een sessie, verliest nooit een transcript, en verwijdert nooit geverifieerde kennis.
 
-## Functie-highlights (v0.41.0)
+## Functie-highlights (v0.42.0)
+
+### Nieuw in v0.42.0
+
+De contexthook die bij elke prompt draait is sneller, en OMP-sessies worden een
+bron voor de wiki.
+
+**Een snellere prompthook.** Wiki- en geheugenvectoren staan nu apart, en een
+grote geheugenlaag wordt eerst uitgedund met één bit per dimensie, vóór de exacte
+vergelijking. Op een kopie van een echte index met 12.829 documenten ging de hook
+van 771 naar 135 ms (mediaan, zonder de tijd om de prompt te embedden, op een
+machine die ook ander werk deed). De geheugenresultaten waren gelijk voor alle
+1224 testvragen. De wikivolgorde verandert wel: het verwachte artikel stond even
+vaak in de top drie als voorheen (328 van 329), maar de artikelen eromheen kunnen
+anders zijn. De bitstap vraagt vectoren van minstens 2560 dimensies en een laag
+van meer dan ongeveer 2000 documenten; kleinere indexen worden exact doorzocht.
+
+**OMP-sessies als bron.** `import-cc-history.py --source-format omp` en de
+nachtelijke run importeren gesloten sessies van oh-my-pi (OMP), en
+`wiki-distill.py` maakt er wiki-artikelen van. De vault krijgt een stub met
+metadata; het transcript blijft in de eigen opslag van OMP. Dit vraagt `omp`
+18.14.1 of nieuwer op het PATH, en de geheugensweep leest deze sessies niet.
+`/destilleer` laat ze met rust.
+
+**Werk een sweepachterstand weg.** `sweep-chain.py` herhaalt de geheugensweep tot
+er geen transcript meer wacht, doet het onderhoud één keer aan het eind, en geeft het op als runs geen voortgang boeken. Je
+start het script zelf, en een stopvlag beëindigt het tussen twee runs.
+
+**Voordat je upgradet.** De eerste indexrun na de upgrade zet `kb-index.db` om
+naar indeling 3 (layout 3), in het bestand zelf en zonder opnieuw embeddings te
+berekenen. Op de index hierboven duurde dat 7 tot 12 seconden en was er zolang
+ongeveer 300 MB vrije schijfruimte nodig, ongeveer de helft daarvan in de
+tijdelijke map. v0.41.0 kan een omgezette index lezen maar er geen nieuwe of
+gewijzigde documenten in opslaan, dus draai niet beide versies op één vault.
+Terug naar v0.41.0 vraagt een herbouw van de index met de scripts van v0.41.0:
+`build-kb-index.py --rebuild`. Een nachtelijke run waarin een import mislukt,
+eindigt nu als `partial` in plaats van `done`.
 
 ### Nieuw in v0.41.0
 
@@ -1037,7 +1073,7 @@ De stopvlag werkt met opzet tussen runs en onderbreekt een lopende sweep nooit. 
 
 De ketting wacht in plaats van te duwen: hij zit een elders gestarte sweep uit (de sessiestart-hook start er ook een, wat een gemiste beurt is en geen fout) en houdt zich in onder `MIN_FREE_GB` vrij geheugen. Hij schrijft een regel per run naar `~/KennisBank/.claude/sweep-chain.log`.
 
-Transcripts per run is de knop die telt, niet het tijdbudget. Capture kost ongeveer 300 s per transcript, maar de onderhoudsstaart na de lus kost ongeveer 3300 s per run ongeacht hoeveel transcripts hij deed, dus de kosten per transcript zijn 300 + 3300/N: gemeten 580 s bij N=10 en 277 s bij N=40. Het plafond is de sweep-lease (`LEASE_MAX_SEC`, 14400 s) en niet het rendement, want een run die zijn lease overleeft stopt met verversen en dan kan een tweede sweep ernaast starten.
+Elke run krijgt een uur (`KB_SWEEP_TIME_BUDGET` gaat daarboven) en slaat het onderhoud over; de keten doet het onderhoud één keer, na de laatste sweep. Houd het budget ruim onder de lease van de sweep (`LEASE_MAX_SEC`, 14400 s): een run die zijn lease overleeft ververst die niet meer, en dan kan er een tweede sweep naast starten.
 
 ## Je retrieval meten
 

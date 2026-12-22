@@ -7,26 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-22
+
 ### Added
 
-- **`scripts/sweep-chain.py` repeats the sweep until the transcript backlog is
-  empty.** One run stops on its own budget by design, since the sweep shares a
-  GPU with the embedding model serving recall, and nothing in the repository
-  repeated it: on 2026-09-09 a backlog of 97 transcripts had stood still for 35
-  hours. A throwaway version drained it to zero in about thirteen hours with no
-  errors, and the numbers are the reason to keep it. Capture costs ~300 s per
-  transcript, but the maintenance tail costs ~3300 s PER RUN whatever the run
-  handled, so cost per transcript is 300 + 3300/N -- measured 580 s at N=10 and
-  277 s at N=40. Raising `KB_SWEEP_TIME_BUDGET` changed nothing because `--max`
-  bound first. The ceiling on N is `_sweepstate.LEASE_MAX_SEC`, not the return.
-  Three things the chain gets right that are not obvious: the memory gate takes
-  the median of three samples, because free memory swung 2.5 to 4.4 GB within
-  four seconds here and a single reading blocked at a false 1.7 GB where the
-  median read 6.6; a lock collision with the session-start hook is a missed turn
-  that waits and retries rather than counting toward the give-up threshold; and
-  the stop flag `<vault>/.claude/.sweep-stop` takes effect BETWEEN runs, since
-  the append-only watermark would mark a half-processed transcript as swept.
-  Documented under "Draining a transcript backlog" in the README.
+- **OMP (oh-my-pi) sessions can be imported and distilled into the wiki, and the transcript stays where OMP keeps it.**
+  `import-cc-history.py --source-format omp` reads the native session store (`~/.omp/agent/sessions`; `OMP_PROFILE`,
+  `PI_PROFILE`, `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR` and, on Linux and macOS, `XDG_DATA_HOME` are followed; `--source`
+  names another directory) and writes one `raw-sessie-<date>-omp-<id>.md` per session. That stub holds metadata only:
+  session id, path of the JSONL, working directory, date, counts of turns and tool calls, model names and the version in
+  the session header. No prompt, no answer and no copy of the JSONL goes into it. The files of subagents and advisors,
+  which OMP keeps one directory deeper, are not sessions and are left out.
+  A session is a tree of entries. Only its active branch is read (`_omp_session.py`), so an abandoned branch is neither
+  counted nor distilled.
+  **Sessions in use wait.** The import, the pending list and the distillation ask OMP which sessions a running `omp`
+  holds (`omp session lease --json`, in OMP since 18.14.1). A session that OMP could not probe counts as in use. When
+  the question itself fails, the import writes nothing and exits with 2. A file that changes while it is read is left
+  for the next run.
+  **A continued session comes back.** The watermark `.distilled` records an OMP session together with the size and
+  modification time of its file, so a session that grew after it was distilled is pending again. When OMP moved the
+  file, the next import writes the new path into the stub.
+  **Where it runs.** `nightly-dream.py` imports OMP sessions when the store exists, and `wiki-distill.py --pending`
+  distils them; no hook imports them. Without `omp` on the PATH the nightly run skips them and says so in its notes. The
+  start notice and `/destilleer` work on `01-raw/transcripts` as before and leave OMP sessions out;
+  `distill-notify.py --list-pending --with-omp` lists both. The memory sweep does not read OMP sessions, so they yield
+  wiki articles and no memories.
+  **What leaves the machine** is what already did for Claude Code sessions: `wiki-distill.py` sends the text of the
+  session (at most 40,000 characters, sampled from a longer one) to the model that is configured. With
+  `nightly-dream.py --cloud-provider` that is the cloud provider for whatever the local pass did not finish, and the
+  text is not redacted first.
+  Tests: `tests/test_omp_sessions.py`; it needs no OMP, no model and no network.
+
+- **`scripts/sweep-chain.py` repeats the memory sweep until the transcript backlog is empty.** One run stops on its own
+  budget by design, since the sweep shares a GPU with the embedding model that serves recall. The chain skips
+  maintenance in every run and does it once at the end, waits for a sweep that was started elsewhere, holds off when
+  free memory is low (measured on Windows only; the median of three samples), and stops after five runs without
+  progress. The stop flag `<vault>/.claude/.sweep-stop` takes effect between runs. Documented under "Draining a
+  transcript backlog" in the README.
 
 ### Changed
 
@@ -274,6 +291,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `test_index_neighbours.py` build their index at 8 dimensions, so that the consumers run on a layout 3 table.
 
 ### Fixed
+
+- **`wiki-distill.py` no longer marks a transcript as distilled when the article limit kept its articles out.**
+  Once a run had written `--max-articles` (30) articles, it went on reading transcripts, wrote nothing for them and
+  marked them as done. It now stops at the limit, and a transcript that was cut off halfway stays pending.
+
+- **A nightly run whose import fails is reported as `partial`** (exit 2). It used to end as `done` when nothing else
+  was left. A vault without `01-raw/transcripts` is not a failure.
 
 - **The prompt hook leaves the load of a cold embedding model to the warm-up.**
   Ollama ties a model load to the client that asked for it and drops the load when that client hangs up. The hook asked
@@ -2910,7 +2934,8 @@ The integration grew out of a hands-on test of Understand-Anything against a rea
 
 - Initial release. Core slash commands (`/sessielog`, `/wiki`, `/intake`, `/stale`), four utility scripts (`auto-crosslink.py`, `intake-scan.py`, `semantic-tiling.py`, `stale-check.py`), session-log and wiki-article templates, vault scaffolding via `setup.sh`, `/autoresearch` skill, `CLAUDE.md.template`.
 
-[Unreleased]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/Jvdbreemen/LLmWiki-KennisBank/compare/v0.37.0...v0.39.0

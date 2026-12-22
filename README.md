@@ -73,7 +73,43 @@ Vendor memory systems (Mem0, Zep, Letta, Cognee) are powerful but cloud-shaped: 
 
 The design bias throughout: **deterministic where possible, LLM only where it adds judgment, fail-open everywhere**. A dead model never blocks a session, never loses a transcript, and never deletes verified knowledge.
 
-## Feature highlights (v0.41.0)
+## Feature highlights (v0.42.0)
+
+### New in v0.42.0
+
+The context hook that runs on every prompt is faster, and OMP sessions become a
+source for the wiki.
+
+**A faster prompt hook.** Wiki and memory vectors are now stored apart, and a
+large memory layer is first narrowed down with one bit per dimension before the
+exact comparison. On a copy of a real index of 12,829 documents the hook went
+from 771 to 135 ms (median, without the time to embed the prompt, on a machine
+that was not idle). The memory results were the same for all 1224 test
+questions. The wiki ranking does change: the expected article was in the top
+three as often as before (328 of 329), but the articles around it can differ.
+The bit step needs vectors of 2560 dimensions or more and a layer of more than
+about 2000 documents; smaller indexes are scanned exactly.
+
+**OMP sessions as a source.** `import-cc-history.py --source-format omp` and the
+nightly run import closed oh-my-pi (OMP) sessions, and `wiki-distill.py` turns
+them into wiki articles. The vault gets a stub with metadata; the transcript
+stays in OMP's own store. It needs `omp` 18.14.1 or later on the PATH, and the
+memory sweep does not read these sessions. `/destilleer`
+leaves them alone.
+
+**Drain a sweep backlog.** `sweep-chain.py` repeats the memory sweep until no
+transcript is waiting, does maintenance once at the end, and gives up when runs
+make no progress. You start it by
+hand, and a stop flag ends it between two runs.
+
+**Before you upgrade.** The first index run after the upgrade migrates
+`kb-index.db` to layout 3, in place and without computing embeddings again. It
+took 7 to 12 seconds on the index above and needed about 300 MB of free disk
+space for that time, roughly half of it in the temp directory. v0.41.0 can read
+a migrated index but cannot add new or changed documents to it, so do not run
+both versions on one vault. Going back to v0.41.0 needs a rebuild of the index
+with the v0.41.0 scripts: `build-kb-index.py --rebuild`. A nightly run in which
+an import fails now ends as `partial` instead of `done`.
 
 ### New in v0.41.0
 
@@ -1005,7 +1041,7 @@ The stop flag deliberately takes effect between runs and never interrupts a runn
 
 The chain waits rather than pushes: it sits out a sweep started elsewhere (the session-start hook launches one too, which is a missed turn and not a failure), and it holds off below `MIN_FREE_GB` free memory. It writes one line per run to `~/KennisBank/.claude/sweep-chain.log`.
 
-Transcripts per run is the knob that matters, not the time budget. Capture costs roughly 300 s per transcript, but the maintenance tail after the loop costs roughly 3300 s per run regardless of how many transcripts it handled, so the cost per transcript is 300 + 3300/N: measured at 580 s for N=10 and 277 s for N=40. The ceiling is the sweep lease (`LEASE_MAX_SEC`, 14400 s), not the return, because a run that outlives its lease stops refreshing it and a second sweep can start beside it.
+Each run gets an hour (`KB_SWEEP_TIME_BUDGET` overrides that) and skips maintenance; the chain runs maintenance once, after the last sweep. Keep the budget well under the sweep lease (`LEASE_MAX_SEC`, 14400 s): a run that outlives its lease stops refreshing it, and a second sweep can start beside it.
 
 ## Measuring your retrieval
 
