@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 """
-import-cc-history.py — Importeer Claude Code history of native OMP-sessies als KennisBank-index.
+import-cc-history.py — Importeer Claude Code session-history naar de KennisBank.
 
-Claude Code-bron: $HOME/.claude/projects/<cwd-slug>/<session-uuid>.jsonl.
-OMP-bron: JSONL uit de actieve OMP session store. OMP-import schrijft uitsluitend
-metadata naar $VAULT/01-raw/sessies/; het transcript blijft in de native store.
+Met --source-format omp: gesloten OMP-sessies (oh-my-pi) als stub met alleen
+metadata; het transcript blijft in de opslag van OMP. Zie import_omp().
 
-Per gesloten sessie komt er één raw-sessie-stub in $VAULT/01-raw/sessies/.
-De OMP-stub bevat een `source_path` naar de native JSONL, geen prompt of transcripttekst.
+Bron: $HOME/.claude/projects/<cwd-slug>/<session-uuid>.jsonl
+Eén jsonl-bestand bevat één sessie. Records hebben velden zoals:
+  type:        permission-mode | attachment | file-history-snapshot |
+               user | assistant | system | last-prompt | queue-operation
+  message:     {role, content, model?, ...}        (alleen op user/assistant)
+  timestamp:   ISO-8601 string (UTC, met Z)
+  cwd:         absolute pad waar CC draaide
+  sessionId:   UUID (matcht meestal de bestandsnaam)
+  version:     CC-versie
+  gitBranch:   actieve git-branch tijdens de turn
+
+Per sessie schrijven we één raw-sessie-log naar
+  $HOME/KennisBank/01-raw/sessies/raw-sessie-YYYY-MM-DD-<slug>.md
 
 Gebruik:
   python3 import-cc-history.py [--dry-run] [--verbose] [--json]
-                               [--force] [--vault PATH] [--source PATH]
-                               [--source-format {claude,omp}] [--projects-dir PATH]
+                               [--force] [--vault PATH]
+                               [--projects-dir PATH]
                                [--limit N]
 """
 
@@ -31,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _vaultpath import vault_root  # noqa: E402
 from _common import _today_iso, _utcnow_iso, print_summary, slugify  # noqa: E402
 from _transcript import extract_text, is_agent_invocation  # noqa: E402
-from _session_stub import read_frontmatter  # noqa: E402
+from _session_stub import OMP_STUB_GLOB, read_frontmatter  # noqa: E402
 from _omp_session import (  # noqa: E402
     active_entry_ids, iter_active_entries, live_session_ids, omp_sessions_dir,
     read_header, session_fingerprint,
@@ -218,40 +228,43 @@ def parse_omp_session(jsonl_path: Path) -> dict | None:
     }
 
 
-def render_omp_body(meta: dict, imported_at: str) -> str:
-    """Write only session metadata; the OMP JSONL stays in its native store."""
-    source_id = str(meta["session_id"])
-    source_path = str(Path(meta["source_path"]).resolve())
-    fm_lines = [
+def render_omp_frontmatter(meta: dict, fingerprint: tuple[int, int], imported_at: str) -> str:
+    def q(value) -> str:
+        return json.dumps(value, ensure_ascii=False)
+    return "\n".join([
         "---",
-        f"title: {json.dumps('OMP session ' + meta['date'], ensure_ascii=False)}",
+        f"title: {q('OMP session ' + meta['date'])}",
         "type: raw-sessie",
         "source: omp-session",
         "source_format: omp",
-        f"source_id: {json.dumps(source_id)}",
-        f"source_path: {json.dumps(source_path, ensure_ascii=False)}",
+        f"source_id: {q(meta['session_id'])}",
+        f"source_path: {q(str(Path(meta['source_path']).resolve()))}",
+        f"source_fingerprint: {q(fingerprint_text(fingerprint))}",
         f"date: {meta['date']}",
         f"imported_at: {imported_at}",
         f"turns_user: {meta['user_turns']}",
         f"turns_assistant: {meta['assistant_turns']}",
+        f"tool_uses: {meta['tool_use_count']}",
+        f"models: {q(meta['models'])}",
+        f"cwd: {q(meta['cwd'])}",
+        f"session_version: {q(meta['version'])}",
         "tags: [omp-session, import-omp]",
         "status: raw",
-    ]
-    if meta.get("cwd"):
-        fm_lines.append(f"cwd: {json.dumps(meta['cwd'], ensure_ascii=False)}")
-    if meta.get("version") is not None:
-        fm_lines.append(f"session_version: {json.dumps(meta['version'])}")
-    if meta.get("models"):
-        fm_lines.append(f"models: {json.dumps(meta['models'], ensure_ascii=False)}")
-    fm_lines.append("---")
-    body = "\n".join(fm_lines) + "\n\n" + "\n".join([
+        "---",
+    ]) + "\n"
+
+
+def render_omp_body(meta: dict) -> str:
+    """The part below the frontmatter: fixed text, so a later import can leave it alone."""
+    return "\n".join([
+        "",
         f"# OMP session {meta['date']}",
         "",
         "## Doel",
         "Native OMP session; the source JSONL remains in OMP storage.",
         "",
         "## Samenvatting",
-        f"Metadata stub for {meta['user_turns']} user and {meta['assistant_turns']} assistant turns.",
+        "Metadata stub; the counts are in the frontmatter.",
         "",
         "## Output",
         "",
@@ -261,17 +274,115 @@ def render_omp_body(meta: dict, imported_at: str) -> str:
         "## Vervolgacties",
         "",
         "## AI-verantwoording",
-        f"- Model(len): {', '.join(meta['models']) if meta['models'] else 'onbekend'}",
-        f"- Tool-use count: {meta['tool_use_count']}",
         "- Bron: OMP JSONL; niet gekopieerd naar de vault.",
         "",
     ])
-    return body
+
+
+def fingerprint_text(fingerprint: tuple[int, int]) -> str:
+    return f"{fingerprint[0]}-{fingerprint[1]}"
+
+
+def import_omp(root: Path, out_dir: Path, args) -> int:
+    """Write or refresh one metadata stub per closed OMP session.
+
+    Nothing is written before the lease check has run a second time: a session can
+    be opened again while the others are being read."""
+    summary = {"imported": 0, "skipped": 0, "errors": 0, "files": [], "errors_detail": []}
+    quiet = args.json or not args.verbose
+
+    newest: dict[str, tuple[Path, tuple[int, int]]] = {}
+    # <project>/<session>.jsonl only: deeper files are subagent and advisor runs.
+    for path in collect_jsonl(root, flat=False):
+        header, fingerprint = read_header(path), session_fingerprint(path)
+        if header is None or fingerprint is None:
+            if not quiet:
+                print(f"[skip] {path}: no valid OMP session header")
+            continue
+        known = newest.get(header["id"])
+        if known is None or fingerprint[1] > known[1][1]:
+            newest[header["id"]] = (path, fingerprint)
+
+    # By id, not by name: the name holds the date of the first turn on the active
+    # branch, and that can change when the session goes on.
+    stubs: dict[str, tuple[Path, dict]] = {}
+    for path in sorted(out_dir.glob(OMP_STUB_GLOB)):
+        front = read_frontmatter(path)
+        if front.get("source_format") == "omp":
+            stubs.setdefault(str(front.get("source_id")), (path, front))
+
+    todo = []
+    for session_id, (path, fingerprint) in newest.items():
+        front = stubs[session_id][1] if session_id in stubs else {}
+        if (not args.force and front.get("source_path") == str(path.resolve())
+                and front.get("source_fingerprint") == fingerprint_text(fingerprint)):
+            summary["skipped"] += 1
+            continue
+        todo.append((session_id, path, fingerprint))
+    if args.limit:
+        todo = todo[: args.limit]
+
+    def lease_failed() -> int:
+        print("[error] OMP session lease check failed; no OMP stubs written", file=sys.stderr)
+        return 2
+
+    live = live_session_ids([item[0] for item in todo])
+    if live is None:
+        return lease_failed()
+    staged = []
+    for session_id, path, fingerprint in todo:
+        if session_id in live:
+            summary["skipped"] += 1
+            continue
+        try:
+            meta = parse_omp_session(path)
+        except Exception as e:
+            summary["errors"] += 1
+            summary["errors_detail"].append({"path": str(path), "stage": "parse", "error": str(e)})
+            continue
+        if meta is None:
+            if not quiet:
+                print(f"[skip] {path.name}: no user turns on the active branch")
+            continue
+        staged.append((session_id, path, fingerprint, meta))
+
+    live = live_session_ids([item[0] for item in staged])
+    if live is None:
+        return lease_failed()
+    imported_at = _utcnow_iso()
+    for session_id, path, fingerprint, meta in staged:
+        if session_id in live or session_fingerprint(path) != fingerprint:
+            summary["skipped"] += 1
+            if not quiet:
+                print(f"[skip] {path.name}: in use or changed during the import; next run")
+            continue
+        suffix = re.sub(r"[^a-z0-9]", "", session_id.lower())
+        target = out_dir / f"raw-sessie-{meta['date']}-omp-{suffix}.md"
+        body = render_omp_body(meta)
+        try:
+            if session_id in stubs:
+                target = stubs[session_id][0]
+                if not args.force:   # keep what was written below the frontmatter
+                    body = target.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+            elif target.exists():
+                raise OSError("a stub of another session has this name")
+            if not args.dry_run:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target.write_text(render_omp_frontmatter(meta, fingerprint, imported_at) + body, encoding="utf-8")
+        except (OSError, IndexError) as e:
+            summary["errors"] += 1
+            summary["errors_detail"].append({"path": str(target), "stage": "write", "error": str(e)})
+            continue
+        summary["imported"] += 1
+        summary["files"].append(str(target))
+        if not args.json:
+            print(f"[+] {'dry-run' if args.dry_run else 'imported'} {target}")
+
+    print_summary(summary, args.json)
+    return 0 if summary["errors"] == 0 else 1
 
 
 def render_body(meta: dict, imported_at: str) -> str:
-    if meta.get("source_format") == "omp":
-        return render_omp_body(meta, imported_at)
     source_id = meta.get("session_id") or Path(meta["source_path"]).stem
     fm_lines = [
         "---",
@@ -333,9 +444,6 @@ def render_body(meta: dict, imported_at: str) -> str:
 
 
 def target_path(out_dir: Path, meta: dict) -> Path:
-    if meta.get("source_format") == "omp":
-        suffix = re.sub(r"[^a-z0-9]", "", str(meta.get("session_id", "")).lower())
-        return out_dir / f"raw-sessie-{meta['date']}-omp-{suffix}.md"
     slug = slugify(meta["first_user_text"])
     # Append stable 8-char suffix so same-date same-title sessions don't collide.
     session_id = (meta.get("session_id") or "").strip()
@@ -365,15 +473,17 @@ def collect_jsonl(root: Path, flat: bool) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Importeer Claude Code- of OMP-sessiehistory als metadata-stubs naar 01-raw/sessies/.")
+        description="Importeer Claude Code sessie-history naar 01-raw/sessies/."
+    )
     parser.add_argument("--vault", type=Path, default=VAULT_DEFAULT,
                         help=f"Vault root (default: {VAULT_DEFAULT})")
     parser.add_argument("--projects-dir", type=Path, default=CC_PROJECTS_DIR_DEFAULT,
                         help=f"CC projects directory (default: {CC_PROJECTS_DIR_DEFAULT})")
     parser.add_argument("--source", type=Path, default=None,
-                        help="Bronmap met JSONL; voor Claude een platte archiefmap, voor OMP de sessiemap.")
+                        help="Platte map met gearchiveerde *.jsonl-transcripts "
+                             "(bv. $VAULT/01-raw/transcripts). Overschrijft --projects-dir.")
     parser.add_argument("--source-format", choices=("claude", "omp"), default="claude",
-                        help="Bronformaat (default: claude; OMP leest native sessie-opslag).")
+                        help="omp: gesloten OMP-sessies als metadata-stub (default: claude).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Toon wat geschreven zou worden, schrijf niets.")
     parser.add_argument("--verbose", action="store_true")
@@ -386,11 +496,14 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.source_format == "omp":
-        src_root = args.source if args.source is not None else omp_sessions_dir()
-        # <project>/<session>.jsonl only: deeper files are subagent and advisor runs.
-        flat = False
-    elif args.source is not None:
-        src_root = args.source
+        root = args.source if args.source is not None else omp_sessions_dir()
+        if not root.exists():
+            print(f"[error] bron-dir niet gevonden: {root}", file=sys.stderr)
+            return 2
+        return import_omp(root, args.vault / "01-raw" / "sessies", args)
+
+    if args.source is not None:
+        src_root: Path = args.source
         flat = True
     else:
         src_root = args.projects_dir
@@ -401,51 +514,28 @@ def main() -> int:
         print(f"[error] bron-dir niet gevonden: {src_root}", file=sys.stderr)
         return 2
 
-    jsonl_files = collect_jsonl(src_root, flat)
-    active_skipped = 0
-    if args.source_format == "omp":
-        newest_by_id: dict[str, tuple[int, Path]] = {}
-        for path in jsonl_files:
-            header = read_header(path)
-            if header is None:
-                if args.verbose:
-                    print(f"[skip] {path}: geen geldige OMP-sessionheader")
-                continue
-            session_id = str(header["id"])
-            fingerprint = session_fingerprint(path)
-            if fingerprint is None:
-                continue
-            previous = newest_by_id.get(session_id)
-            if previous is None or fingerprint[1] > previous[0]:
-                newest_by_id[session_id] = (fingerprint[1], path)
-        live = live_session_ids(list(newest_by_id))
-        if live is None:
-            print("[error] OMP session lease check failed; no OMP stubs written", file=sys.stderr)
-            return 2
-        active_skipped = sum(1 for session_id in newest_by_id if session_id in live)
-        jsonl_files = [path for session_id, (_, path) in newest_by_id.items() if session_id not in live]
-    if args.limit:
-        jsonl_files = jsonl_files[: args.limit]
-
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
+    jsonl_files = collect_jsonl(src_root, flat)
+    if args.limit:
+        jsonl_files = jsonl_files[: args.limit]
+
     imported = 0
-    skipped = active_skipped
+    skipped = 0
     errors = 0
     files_out: list[str] = []
     errors_detail: list[dict] = []
     imported_at = _utcnow_iso()
 
     for jp in jsonl_files:
-        before = session_fingerprint(jp) if args.source_format == "omp" else None
-        if args.source_format == "claude" and _is_agent_invocation(jp):
+        if _is_agent_invocation(jp):
             if args.verbose:
                 print(f"[skip] {jp.name}: agent/plugin-aanroep, geen sessie")
             continue
 
         try:
-            meta = parse_omp_session(jp) if args.source_format == "omp" else parse_session(jp)
+            meta = parse_session(jp)
         except Exception as e:
             errors += 1
             errors_detail.append({"path": str(jp), "stage": "parse", "error": str(e)})
@@ -455,20 +545,11 @@ def main() -> int:
 
         if meta is None:
             if args.verbose:
-                print(f"[skip] {jp.name}: no user turns on the active branch")
-            continue
-        if args.source_format == "omp" and before != session_fingerprint(jp):
-            skipped += 1
-            if args.verbose:
-                print(f"[skip] {jp.name}: OMP source changed during import; retry next run")
+                print(f"[skip] {jp.name}: no user turns")
             continue
 
         target = target_path(out_dir, meta)
-        # OMP moves a session file when its working directory changes: write the stub
-        # again, or its source_path points at nothing and the session is never distilled.
-        moved = (args.source_format == "omp" and target.exists()
-                 and read_frontmatter(target).get("source_path") != str(jp.resolve()))
-        if target.exists() and not args.force and not moved:
+        if target.exists() and not args.force:
             skipped += 1
             if args.verbose or not args.json:
                 print(f"[skip] exists: {target}")

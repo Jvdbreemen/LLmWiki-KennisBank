@@ -11,38 +11,35 @@ from pathlib import Path
 from typing import Iterator
 
 
+def _profile() -> str:
+    name = os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", "")).strip()
+    return "" if name == "default" else name
+
+
+def _config_root() -> Path:
+    root = Path(os.environ.get("PI_CONFIG_DIR") or ".omp").expanduser()
+    root = root if root.is_absolute() else Path.home() / root
+    return root / "profiles" / _profile() if _profile() else root
+
+
 def omp_agent_dir() -> Path:
-    """Return the active OMP agent directory, honoring named profiles."""
-    if "OMP_PROFILE" in os.environ:
-        profile = os.environ["OMP_PROFILE"]
-    else:
-        profile = os.environ.get("PI_PROFILE", "")
-    config_root = Path(os.environ.get("PI_CONFIG_DIR") or ".omp").expanduser()
-    if not config_root.is_absolute():
-        config_root = Path.home() / config_root
-    if profile.strip() and profile.strip() != "default":
-        return config_root / "profiles" / profile / "agent"
-    return Path(os.environ.get("PI_CODING_AGENT_DIR") or (config_root / "agent"))
-
-
-def _xdg_agent_dir() -> Path | None:
-    """OMP's XDG data directory, used on Linux and macOS once it exists.
-
-    OMP looks there only while the agent directory is the default one."""
-    base = os.environ.get("XDG_DATA_HOME")
-    if not base or not sys.platform.startswith(("linux", "darwin")):
-        return None
-    if os.environ.get("PI_CONFIG_DIR") or os.environ.get("PI_CODING_AGENT_DIR"):
-        return None
-    root = Path(base) / "omp"
-    profile = os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", "")).strip()
-    if profile and profile != "default":
-        root = root / "profiles" / profile
-    return root if root.is_dir() else None
+    """The active agent directory. A named profile ignores PI_CODING_AGENT_DIR."""
+    override = os.environ.get("PI_CODING_AGENT_DIR")
+    if override and not _profile():
+        return Path(override).expanduser().absolute()
+    return _config_root() / "agent"
 
 
 def omp_sessions_dir() -> Path:
-    return (_xdg_agent_dir() or omp_agent_dir()) / "sessions"
+    """OMP's rule: on Linux and macOS an existing XDG data directory replaces the
+    agent directory, as long as that one is not relocated."""
+    base = os.environ.get("XDG_DATA_HOME")
+    if base and sys.platform.startswith(("linux", "darwin")) and omp_agent_dir() == _config_root() / "agent":
+        root = Path(base) / "omp"
+        root = root / "profiles" / _profile() if _profile() else root
+        if root.is_dir():
+            return root / "sessions"
+    return omp_agent_dir() / "sessions"
 
 
 def omp_available() -> bool:

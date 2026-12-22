@@ -31,7 +31,7 @@ T0 = dt.datetime(2026, 12, 1, 1, 0, 0)
 
 def args(**kw):
     base = dict(deadline_dt=T0 + dt.timedelta(hours=4), wiki_minutes=90, cloud_minutes=20, local_model=None, cloud_provider="openrouter",
-                cloud_model="m/x", cloud_key_env=None, sweep_max=20, max_articles=30, skip=[], notify_cmd=None)
+                cloud_model="m/x", cloud_key_env=None, cloud_omp=False, sweep_max=20, max_articles=30, skip=[], notify_cmd=None)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -93,6 +93,19 @@ class NightTest(unittest.TestCase):
         rep = f.run(args())
         self.assertEqual([c[1] for c in f.calls if c[0] == "import-cc-history.py"][1], ("--source-format", "omp"))
         self.assertEqual((rep["phases"]["import_omp"], rep["status"]), ("rc=0", "done"))
+
+    def test_the_cloud_pass_reads_omp_sessions_only_when_asked(self):
+        for wanted in (False, True):
+            f = Fake(local_wiki_clears=False)
+            f.run(args(cloud_omp=wanted))
+            local, cloud = [c[1] for c in f.calls if c[0] == "wiki-distill.py"]
+            self.assertIn("--with-omp", local)
+            self.assertEqual("--with-omp" in cloud, wanted)
+
+    def test_a_warning_is_not_counted_as_a_transcript(self):
+        done = subprocess.CompletedProcess([], 0, stdout="", stderr="[distill-notify] OMP source is gone")
+        with mock.patch.object(N.subprocess, "run", return_value=done):
+            self.assertEqual(N.count_pending_distill(Path(".")), 0)
 
     def test_a_failed_omp_import_makes_the_night_partial(self):
         self.omp_store.mkdir()

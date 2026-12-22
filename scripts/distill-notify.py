@@ -16,6 +16,7 @@ FAIL-OPEN, ALTIJD: elke fout eindigt met exit 0 en injecteert niets.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import sys
@@ -83,6 +84,16 @@ def pending_omp(vault: Path) -> list[str]:
     return [key for key in sorted(found, key=found.get) if found[key][1] not in live]
 
 
+def pending_with_omp(vault: Path) -> list[str]:
+    """Both queues in one, oldest day first, so an old OMP backlog does not go
+    before the sessions of today."""
+    from _omp_session import parse_version_key
+    dated = [(stem[:10], stem) for stem in pending(vault)]
+    dated += [(dt.datetime.fromtimestamp(parse_version_key(key)[2] / 1e9).date().isoformat(), key)
+              for key in pending_omp(vault)]
+    return [item for _, item in sorted(dated, key=lambda pair: pair[0])]
+
+
 def mark(vault: Path, stems: list[str]) -> int:
     """Append exact de meegegeven stems aan .distilled (dedup). Markeert nooit
     de hele map: alleen de set die /destilleer daadwerkelijk verwerkte."""
@@ -130,7 +141,7 @@ def main() -> int:
             print(f"[distill-notify] gemarkeerd: {n} stem(s)", file=sys.stderr)
             return 0
         if argv and argv[0] == "--list-pending":
-            for s in pending(vault) + (pending_omp(vault) if "--with-omp" in argv else []):
+            for s in (pending_with_omp if "--with-omp" in argv else pending)(vault):
                 print(s)
             return 0
         # Alleen het SessionStart-meldpad gate-t op distill_notify. De

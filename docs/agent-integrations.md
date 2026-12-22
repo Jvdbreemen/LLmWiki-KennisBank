@@ -336,7 +336,7 @@ this; run it by hand or let the nightly pass do it:
 ```bash
 python3 <vault>/.claude/scripts/import-cc-history.py --source-format omp --dry-run
 python3 <vault>/.claude/scripts/import-cc-history.py --source-format omp
-python3 <vault>/.claude/scripts/wiki-distill.py --pending --minutes 60   # every pending session, not only OMP
+python3 <vault>/.claude/scripts/wiki-distill.py --pending --with-omp --minutes 60   # OMP sessions and the archive
 ```
 
 `nightly-dream.py` runs the import by itself when the session store exists. The
@@ -367,9 +367,9 @@ user or project name to anyone you share the vault with.
 
 Distillation reads user and assistant text on the active branch of the session,
 and sends it to the configured model: at most 40,000 characters, sampled from
-the start, middle and end of a longer session. That is local by default; with a
-cloud provider configured (for example `nightly-dream.py --cloud-provider`) the
-text goes there, unredacted.
+the start, middle and end of a longer session. The text is not redacted.
+`wiki-distill.py` reads OMP sessions only with `--with-omp`, and the cloud pass of
+`nightly-dream.py` only with `--cloud-omp`; without it they stay on the local model.
 
 A session that you continue later becomes pending again. A session with less
 than 4000 characters of text is marked as done without an article. The memory

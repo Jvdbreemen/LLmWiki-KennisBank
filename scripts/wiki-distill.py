@@ -405,6 +405,8 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--pending", action="store_true", help="every transcript not yet in the .distilled watermark (newest first)")
     g.add_argument("--stems", nargs="+", help="these transcript stems")
+    ap.add_argument("--with-omp", action="store_true",
+                    help="with --pending: also closed OMP sessions; their text goes to the configured model")
     ap.add_argument("--minutes", type=float, help="stop starting new transcripts after this many minutes")
     ap.add_argument("--deadline", help="HH:MM today (or tomorrow when already past): stop starting new transcripts")
     ap.add_argument("--max-articles", type=int, default=30)
@@ -413,7 +415,7 @@ def main(argv=None) -> int:
     vault = vault_root()
     stems = a.stems
     if a.pending:
-        rc, out = run_py(vault, "distill-notify.py", "--list-pending", "--with-omp", timeout=120)
+        rc, out = run_py(vault, "distill-notify.py", "--list-pending", *(["--with-omp"] if a.with_omp else []), timeout=120)
         if rc != 0:
             print("wiki-distill: cannot list pending transcripts", file=sys.stderr)
             return 1

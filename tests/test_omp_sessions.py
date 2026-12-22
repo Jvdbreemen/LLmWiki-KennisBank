@@ -111,8 +111,13 @@ class ReaderTest(Base):
             self.assertNotIn(self.tmp, omp.omp_sessions_dir().parents)
             (self.tmp / "omp").mkdir()
             self.assertEqual(omp.omp_sessions_dir(), self.tmp / "omp" / "sessions")
+            os.environ["PI_CONFIG_DIR"] = str(self.tmp / "elsewhere")
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "omp" / "sessions")
+            os.environ["PI_CODING_AGENT_DIR"] = str(self.tmp / "agent")
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "agent" / "sessions")
+            del os.environ["PI_CODING_AGENT_DIR"]
             with mock.patch.object(omp.sys, "platform", "win32"):
-                self.assertNotIn(self.tmp, omp.omp_sessions_dir().parents)
+                self.assertEqual(omp.omp_sessions_dir(), self.tmp / "elsewhere" / "agent" / "sessions")
 
     def test_a_broken_line_is_skipped(self):
         with self.session.open("a", encoding="utf-8") as f:
@@ -187,6 +192,32 @@ class ImportTest(Base):
         self.run_import()
         self.assertEqual(sorted(self.stubs.glob(stub.OMP_STUB_GLOB)), self.found())
         self.assertEqual(stub.find_omp_stub(self.vault, SID), self.found()[0])
+
+    def test_a_session_opened_during_the_import_waits(self):
+        argv = ["x", "--source-format", "omp", "--source", str(self.store), "--vault", str(self.vault)]
+        for second, code in (({SID}, 0), (None, 2)):
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(imp, "live_session_ids", side_effect=[set(), second]):
+                self.assertEqual(imp.main(), code)
+            self.assertEqual(self.found(), [])
+
+    def test_a_continued_session_keeps_its_stub_and_the_text_in_it(self):
+        self.run_import()
+        path, = self.found()
+        path.write_text(path.read_text(encoding="utf-8") + "my own note\n", encoding="utf-8")
+        later = msg("n", None, "user", "A new root.")
+        self.write(records() + [{**later, "timestamp": "2026-11-05T09:00:00Z"}])
+        self.run_import()
+        self.assertEqual(self.found(), [path])
+        self.assertIn("my own note", path.read_text(encoding="utf-8"))
+        self.assertEqual(stub.read_frontmatter(path)["turns_user"], 1)
+
+    def test_an_unchanged_session_is_not_read_again(self):
+        self.run_import()
+        with mock.patch.object(imp, "parse_omp_session") as parse:
+            self.run_import()
+        parse.assert_not_called()
+        self.assertEqual(len(self.found()), 1)
 
     def test_a_second_import_adds_nothing(self):
         self.run_import()
@@ -266,6 +297,16 @@ class PendingTest(Base):
 
     def test_the_archive_queue_and_the_notice_leave_omp_out(self):
         self.assertEqual(notify.pending(self.vault), [])
+
+    def test_the_joint_queue_is_ordered_by_day(self):
+        tdir = self.vault / "01-raw" / "transcripts"
+        tdir.mkdir(parents=True)
+        for day in ("2026-01-01", "2026-12-01"):
+            (tdir / f"{day}-p-aaaa1111.jsonl").write_text("{}\n", encoding="utf-8")
+        os.utime(self.session, (1782000000, 1782000000))   # June 2026
+        with mock.patch.object(omp, "live_session_ids", return_value=set()):
+            queue = notify.pending_with_omp(self.vault)
+        self.assertEqual([q[:4] for q in queue], ["2026", "omp:", "2026"])
 
     def test_a_distilled_history_starts_no_lease_check(self):
         notify.mark(self.vault, self.pending())

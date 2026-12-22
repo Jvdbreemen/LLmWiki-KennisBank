@@ -96,7 +96,8 @@ van meer dan ongeveer 2000 documenten; kleinere indexen worden exact doorzocht.
 **OMP-sessies als bron.** `import-cc-history.py --source-format omp` en de
 nachtelijke run importeren gesloten sessies van oh-my-pi (OMP), en
 `wiki-distill.py` maakt er wiki-artikelen van. De vault krijgt een stub met
-metadata; het transcript blijft in de eigen opslag van OMP. Dit vraagt `omp`
+metadata; het transcript blijft in de eigen opslag van OMP, en een cloudpass
+leest deze sessies alleen als je daar met `--cloud-omp` om vraagt. Dit vraagt `omp`
 18.14.1 of nieuwer op het PATH, en de geheugensweep leest deze sessies niet.
 `/destilleer` laat ze met rust.
 
@@ -1073,7 +1074,7 @@ De stopvlag werkt met opzet tussen runs en onderbreekt een lopende sweep nooit. 
 
 De ketting wacht in plaats van te duwen: hij zit een elders gestarte sweep uit (de sessiestart-hook start er ook een, wat een gemiste beurt is en geen fout) en houdt zich in onder `MIN_FREE_GB` vrij geheugen. Hij schrijft een regel per run naar `~/KennisBank/.claude/sweep-chain.log`.
 
-Elke run krijgt een uur (`KB_SWEEP_TIME_BUDGET` gaat daarboven) en slaat het onderhoud over; de keten doet het onderhoud één keer, na de laatste sweep. Houd het budget ruim onder de lease van de sweep (`LEASE_MAX_SEC`, 14400 s): een run die zijn lease overleeft ververst die niet meer, en dan kan er een tweede sweep naast starten.
+Elke run krijgt een uur (`KB_SWEEP_TIME_BUDGET` gaat daarboven) en slaat het onderhoud over; de ketting doet het onderhoud één keer, na de laatste sweep, tenzij je haar hebt gestopt. Houd het budget ruim onder de lease van de sweep (`LEASE_MAX_SEC`, 14400 s): een run die zijn lease overleeft ververst die niet meer, en dan kan er een tweede sweep naast starten.
 
 ## Je retrieval meten
 

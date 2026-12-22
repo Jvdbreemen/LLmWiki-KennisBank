@@ -46,14 +46,14 @@ CLOUD_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY"}
 
 
 # ---------------------------------------------------------------- process helpers
-def run_script(vault: Path, script: str, args: list[str], env_extra: dict, timeout: float):
+def run_script(vault: Path, script: str, args: list[str], env_extra: dict, timeout: float, stderr: bool = True):
     """Run a vault script with a CLOSED stdin and a wall-clock cap. (rc, output); rc 124 on timeout."""
     env = {**os.environ, "KENNISBANK_VAULT": str(vault), "PYTHONIOENCODING": "utf-8", **env_extra}
     cmd = [sys.executable, "-I", str(vault / ".claude" / "scripts" / script), *args]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=max(30, timeout),
                            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return r.returncode, (r.stdout or "") + (r.stderr or "")
+        return r.returncode, (r.stdout or "") + ((r.stderr or "") if stderr else "")
     except subprocess.TimeoutExpired as ex:
         out = ex.stdout.decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else (ex.stdout or "")
         return 124, out + "\n[timeout]"
@@ -87,7 +87,7 @@ def count_pending_sweep(vault: Path) -> int:
 
 
 def count_pending_distill(vault: Path) -> int:
-    rc, out = run_script(vault, "distill-notify.py", ["--list-pending", "--with-omp"], {}, 120)
+    rc, out = run_script(vault, "distill-notify.py", ["--list-pending", "--with-omp"], {}, 120, stderr=False)
     return len(out.split()) if rc == 0 else -1
 
 
@@ -178,13 +178,13 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
         l_end, c_end = windows(deadline)
         left = pending_distill(vault)
         if left != 0 and secs(l_end) > 60:
-            rc, out = runner(vault, "wiki-distill.py", ["--pending", "--minutes", f"{secs(l_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
+            rc, out = runner(vault, "wiki-distill.py", ["--pending", "--with-omp", "--minutes", f"{secs(l_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
                              local_env, secs(l_end) + 600)
             rep["phases"]["wiki_local"] = f"rc={rc}: {out.strip().splitlines()[-1][:160] if out.strip() else ''}"
             say(f"nightly-dream: wiki local rc={rc}")
             left = pending_distill(vault)
         if left != 0 and cloud and c_end and secs(c_end) > 60:
-            rc, out = runner(vault, "wiki-distill.py", ["--pending", "--minutes", f"{secs(c_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
+            rc, out = runner(vault, "wiki-distill.py", ["--pending", *(["--with-omp"] if a.cloud_omp else []), "--minutes", f"{secs(c_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
                              cloud, secs(c_end) + 600)
             rep["phases"]["wiki_cloud"] = f"rc={rc}: {out.strip().splitlines()[-1][:160] if out.strip() else ''}"
             say(f"nightly-dream: wiki cloud rc={rc}")
@@ -212,6 +212,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cloud-provider", help="e.g. openrouter; none = local only")
     ap.add_argument("--cloud-model")
     ap.add_argument("--cloud-key-env", help="environment variable holding the cloud key (openrouter: OPENROUTER_API_KEY)")
+    ap.add_argument("--cloud-omp", action="store_true",
+                    help="let the cloud pass read OMP sessions too (unredacted); default: local pass only")
     ap.add_argument("--sweep-max", type=int, default=20)
     ap.add_argument("--max-articles", type=int, default=30)
     ap.add_argument("--skip", nargs="*", default=[], choices=["import", "sweep", "wiki"])

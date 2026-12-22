@@ -18,7 +18,9 @@ Stdlib only. Usage: python3 sweep-chain.py
 """
 from __future__ import annotations
 
+import argparse
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -49,6 +51,9 @@ MAX_PER_RUN = 40
 #: that outlives its lease stops refreshing it, and a second sweep can start
 #: beside it.
 RUN_BUDGET_SEC = 3600
+
+#: Exit status when the chain stops by itself while transcripts or maintenance wait.
+INCOMPLETE = 3
 
 #: A run that processed nothing while it DID hold the lock points at something
 #: structural: the model is gone, capture is off, or one transcript throws the
@@ -182,7 +187,7 @@ def wait_until_false(condition, reason: str, max_sec: float,
 def _memory_sweep(*args: str, **env: str) -> "tuple[int, str]":
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "memory-sweep.py"), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",  # stderr: live progress
         env={**os.environ, "PYTHONIOENCODING": "utf-8", **env})
     lines = (proc.stdout or "").strip().splitlines()
     return proc.returncode, lines[-1] if lines else "no output"
@@ -200,18 +205,36 @@ def run_maintenance() -> "tuple[int, str]":
     return _memory_sweep("--maintenance-only", KB_SWEEP_SKIP_MAINTENANCE="0")
 
 
+def processed(last: str, fallback: int) -> int:
+    """What the sweep says it did. The queue length is no measure for it: sessions
+    that end meanwhile make the queue longer."""
+    found = re.search(r"memory-sweep: (\d+) transcripts", last)
+    return int(found.group(1)) if found else max(fallback, 0)
+
+
+def unfinished() -> int:
+    """Status for a chain that stops with work left: 0 when it was asked to."""
+    return 0 if stop_flag().exists() else INCOMPLETE
+
+
 def main() -> int:
     """Drain the backlog, then run maintenance once if anything was processed."""
     progress = {"processed": 0}
     status = drain(progress)
-    if progress["processed"] > 0:
-        if not wait_until_false(lock_busy, "the running sweep", max_sec=LOCK_MAX_WAIT_SEC):
-            log("maintenance skipped; the next regular sweep does it")
-            return status
-        rc, last = run_maintenance()
-        log(f"maintenance ended with status {rc} | {last}")
-        status = status or rc
-    return status
+    if progress["processed"] == 0:
+        return status
+    if (stop_flag().exists()
+            or not wait_until_false(lock_busy, "the running sweep", max_sec=LOCK_MAX_WAIT_SEC)
+            or not wait_until_false(low_memory, f"memory (>{MIN_FREE_GB} GB free)",
+                                    max_sec=MEMORY_MAX_WAIT_SEC, step=MEMORY_WAIT_SEC)):
+        log("maintenance deferred to the next regular sweep")
+        return status or unfinished()
+    rc, last = run_maintenance()
+    if SKIP_MARKER in last:
+        log("maintenance deferred: another sweep held the lock")
+        return status or unfinished()
+    log(f"maintenance ended with status {rc} | {last}")
+    return status or rc
 
 
 def drain(progress: dict) -> int:
@@ -226,7 +249,7 @@ def drain(progress: dict) -> int:
     # Wait out a running sweep rather than standing next to it.
     if not wait_until_false(lock_busy, "the running sweep",
                             max_sec=LOCK_MAX_WAIT_SEC):
-        return 0
+        return unfinished()
 
     empty = 0
     for run in range(1, MAX_RUNS + 1):
@@ -240,6 +263,9 @@ def drain(progress: dict) -> int:
         if not wait_until_false(low_memory, f"memory (>{MIN_FREE_GB} GB free)",
                                 max_sec=MEMORY_MAX_WAIT_SEC,
                                 step=MEMORY_WAIT_SEC):
+            return unfinished()
+        if stop_flag().exists():
+            log(f"stop flag seen; chain stops after {run - 1} runs")
             return 0
 
         begin = time.time()
@@ -253,12 +279,12 @@ def drain(progress: dict) -> int:
             log(f"run {run}: another sweep held the lock; waiting")
             if not wait_until_false(lock_busy, "the other sweep",
                                     max_sec=LOCK_MAX_WAIT_SEC):
-                return 0
+                return unfinished()
             continue
 
         after = pending()
-        done = before - after
-        progress["processed"] += max(done, 0)
+        done = processed(last, before - after)
+        progress["processed"] += done
         free = free_gb()
         log(f"run {run}: {done} processed in {duration}s, {after} still pending"
             f"{f', {free:.1f} GB free' if free is not None else ''} | {last}")
@@ -270,9 +296,11 @@ def drain(progress: dict) -> int:
         if empty >= MAX_EMPTY_RUNS:
             log(f"{empty} runs in a row without progress; chain stops")
             return 1
-    log(f"MAX_RUNS ({MAX_RUNS}) reached, {pending()} still pending")
-    return 0
+    left = pending()
+    log(f"MAX_RUNS ({MAX_RUNS}) reached, {left} still pending")
+    return INCOMPLETE if left else 0
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__.split("\n")[0]).parse_args()
     raise SystemExit(main())

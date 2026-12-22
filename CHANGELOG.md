@@ -25,24 +25,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the question itself fails, the import writes nothing and exits with 2. A file that changes while it is read is left
   for the next run.
   **A continued session comes back.** The watermark `.distilled` records an OMP session together with the size and
-  modification time of its file, so a session that grew after it was distilled is pending again. When OMP moved the
-  file, the next import writes the new path into the stub.
-  **Where it runs.** `nightly-dream.py` imports OMP sessions when the store exists, and `wiki-distill.py --pending`
+  modification time of its file, so a session that grew after it was distilled is pending again. The next import then
+  refreshes the frontmatter of its stub, also when OMP moved the file, and leaves the text below it alone. An unchanged
+  session is not read again.
+  **Where it runs.** `nightly-dream.py` imports OMP sessions when the store exists, and `wiki-distill.py --pending --with-omp`
   distils them; no hook imports them. Without `omp` on the PATH the nightly run skips them and says so in its notes. The
   start notice and `/destilleer` work on `01-raw/transcripts` as before and leave OMP sessions out;
   `distill-notify.py --list-pending --with-omp` lists both. The memory sweep does not read OMP sessions, so they yield
   wiki articles and no memories.
   **What leaves the machine** is what already did for Claude Code sessions: `wiki-distill.py` sends the text of the
-  session (at most 40,000 characters, sampled from a longer one) to the model that is configured. With
-  `nightly-dream.py --cloud-provider` that is the cloud provider for whatever the local pass did not finish, and the
-  text is not redacted first.
+  session (at most 40,000 characters, sampled from a longer one) to the model that is configured, and only with
+  `--with-omp`. The cloud pass of `nightly-dream.py` leaves OMP sessions out unless it runs with `--cloud-omp`; the text
+  is not redacted first.
   Tests: `tests/test_omp_sessions.py`; it needs no OMP, no model and no network.
 
 - **`scripts/sweep-chain.py` repeats the memory sweep until the transcript backlog is empty.** One run stops on its own
   budget by design, since the sweep shares a GPU with the embedding model that serves recall. The chain skips
-  maintenance in every run and does it once at the end, waits for a sweep that was started elsewhere, holds off when
+  maintenance in every run and does it once at the end (not when it was stopped), waits for a sweep that was started elsewhere, holds off when
   free memory is low (measured on Windows only; the median of three samples), and stops after five runs without
-  progress. The stop flag `<vault>/.claude/.sweep-stop` takes effect between runs. Documented under "Draining a
+  progress. It ends with status 3 when work is left that nobody asked it to leave. The stop flag `<vault>/.claude/.sweep-stop` takes effect between runs. Documented under "Draining a
   transcript backlog" in the README.
 
 ### Changed

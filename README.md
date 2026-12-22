@@ -93,7 +93,8 @@ about 2000 documents; smaller indexes are scanned exactly.
 **OMP sessions as a source.** `import-cc-history.py --source-format omp` and the
 nightly run import closed oh-my-pi (OMP) sessions, and `wiki-distill.py` turns
 them into wiki articles. The vault gets a stub with metadata; the transcript
-stays in OMP's own store. It needs `omp` 18.14.1 or later on the PATH, and the
+stays in OMP's own store, and a cloud pass does not read these sessions unless
+you ask for it with `--cloud-omp`. It needs `omp` 18.14.1 or later on the PATH, and the
 memory sweep does not read these sessions. `/destilleer`
 leaves them alone.
 
@@ -1041,7 +1042,7 @@ The stop flag deliberately takes effect between runs and never interrupts a runn
 
 The chain waits rather than pushes: it sits out a sweep started elsewhere (the session-start hook launches one too, which is a missed turn and not a failure), and it holds off below `MIN_FREE_GB` free memory. It writes one line per run to `~/KennisBank/.claude/sweep-chain.log`.
 
-Each run gets an hour (`KB_SWEEP_TIME_BUDGET` overrides that) and skips maintenance; the chain runs maintenance once, after the last sweep. Keep the budget well under the sweep lease (`LEASE_MAX_SEC`, 14400 s): a run that outlives its lease stops refreshing it, and a second sweep can start beside it.
+Each run gets an hour (`KB_SWEEP_TIME_BUDGET` overrides that) and skips maintenance; the chain runs maintenance once, after the last sweep, unless you stopped it. Keep the budget well under the sweep lease (`LEASE_MAX_SEC`, 14400 s): a run that outlives its lease stops refreshing it, and a second sweep can start beside it.
 
 ## Measuring your retrieval
 

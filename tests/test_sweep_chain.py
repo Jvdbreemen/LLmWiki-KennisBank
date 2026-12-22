@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -129,7 +130,7 @@ class SweepChainTest(unittest.TestCase):
         self._patch("lock_busy", lambda: bool(gekeken.append(1)) or False)
         self._sweeps((0, chain.SKIP_MARKER))
         self._pending(12)
-        self.assertEqual(chain.main(), 0)
+        self.assertEqual(chain.main(), chain.INCOMPLETE, "work is left, so not a success")
         self.assertEqual(len(self.runs), chain.MAX_RUNS)
         # Run count alone does not discriminate: a chain that never matched the
         # marker and fell through as zero-progress-with-reset would also reach
@@ -186,6 +187,40 @@ class SweepChainTest(unittest.TestCase):
         self.assertEqual(seen[0][1]["KB_SWEEP_SKIP_MAINTENANCE"], "1")
         self.assertLess(int(seen[0][1]["KB_SWEEP_TIME_BUDGET"]), chain._sweepstate().LEASE_MAX_SEC)
         self.assertEqual(seen[1][0], ["--maintenance-only"])
+
+    def test_the_sweeps_own_count_decides_and_not_the_queue(self):
+        """Three done while three new ones arrive is progress, not an empty run."""
+        done = []
+        self._patch("run_maintenance", lambda: done.append(1) or (0, "ok"))
+        self._sweeps((0, "memory-sweep: 3 transcripts, 5 geschreven"))
+        self._pending(12)
+        self.assertEqual(chain.main(), chain.INCOMPLETE)
+        self.assertEqual((len(self.runs), done), (chain.MAX_RUNS, [1]))
+        self.assertIn('f"memory-sweep: {s[\'processed\']} transcripts', (SCRIPTS / "memory-sweep.py").read_text(encoding="utf-8"))
+
+    def test_maintenance_that_could_not_run_is_not_a_success(self):
+        self._sweeps((0, "memory-sweep: 3 transcripts"))
+        self._patch("run_maintenance", lambda: (0, chain.SKIP_MARKER))
+        self._pending(3, 3, 0)
+        self.assertEqual(chain.main(), chain.INCOMPLETE)
+
+        self._patch("run_maintenance", lambda: self.fail("low on memory"))
+        self._patch("MEMORY_MAX_WAIT_SEC", -1)
+        self._patch("low_memory", lambda: bool(self.runs))
+        self.runs.clear()
+        self._pending(3, 3, 0)
+        self.assertEqual(chain.main(), chain.INCOMPLETE)
+
+    def test_a_flag_raised_while_waiting_for_memory_is_seen(self):
+        self._patch("low_memory", lambda: chain.stop_flag().touch() or False)
+        self._pending(12)
+        self.assertEqual(chain.main(), 0)
+        self.assertEqual(self.runs, [])
+
+    def test_help_starts_nothing(self):
+        out = subprocess.run([sys.executable, str(SCRIPTS / "sweep-chain.py"), "--help"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0)
+        self.assertFalse(chain.log_path().exists())
 
     # --- the stop flag ---------------------------------------------------
 
