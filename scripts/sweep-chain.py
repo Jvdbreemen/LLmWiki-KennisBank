@@ -36,6 +36,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from _common import env_int  # noqa: E402
 from _vaultpath import vault_root  # noqa: E402
 
 #: Well above any backlog seen so far, so the count is never the reason the
@@ -196,10 +197,7 @@ def _memory_sweep(*args: str, **env: str) -> "tuple[int, str]":
 def run_budget() -> int:
     """KB_SWEEP_TIME_BUDGET, kept to at most half the lease so the last transcript
     still fits in it. Without a usable value (0 means no limit there): an hour."""
-    try:
-        wanted = int(os.environ.get("KB_SWEEP_TIME_BUDGET", ""))
-    except ValueError:
-        wanted = 0
+    wanted = env_int("KB_SWEEP_TIME_BUDGET", 0)
     return min(wanted, _sweepstate().LEASE_MAX_SEC // 2) if wanted > 0 else RUN_BUDGET_SEC
 
 
