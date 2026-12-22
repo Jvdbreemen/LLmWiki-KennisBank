@@ -175,7 +175,32 @@ def run_py(vault: Path, script: str, *args: str, timeout: int = 300):
     return r.returncode, r.stdout
 
 
-def strip_text(vault: Path, stem: str) -> str:
+def strip_text(vault: Path, stem: str) -> str | None:
+    from _omp_session import live_session_ids, parse_version_key, version_matches
+    from _session_stub import find_omp_stub, read_frontmatter
+
+    version = parse_version_key(stem)
+    if version is not None:
+        session_id, _, _ = version
+        stub = find_omp_stub(vault, session_id)
+        if stub is None:
+            return None
+        metadata = read_frontmatter(stub)
+        if metadata.get("source_format") != "omp" or str(metadata.get("source_id")) != session_id:
+            return None
+        source = metadata.get("source_path")
+        if not isinstance(source, str):
+            return None
+        src = Path(source)
+        live = live_session_ids([session_id])
+        if live is None or session_id in live or not version_matches(src, stem):
+            return None
+        rc, out = run_py(vault, "strip-transcript.py", str(src), timeout=300)
+        live_after = live_session_ids([session_id])
+        if rc != 0 or live_after is None or session_id in live_after or not version_matches(src, stem):
+            return None
+        return out
+
     src = vault / "01-raw" / "transcripts" / f"{stem}.jsonl"
     if not src.exists():
         return ""
@@ -184,7 +209,14 @@ def strip_text(vault: Path, stem: str) -> str:
 
 
 def find_stub(vault: Path, stem: str):
-    """raw-sessie stub of this archived transcript: source_path names the stem, else the newest one with the same sid8."""
+    """Return the provenance stub for an archived or OMP transcript version."""
+    from _omp_session import parse_version_key
+    from _session_stub import find_omp_stub
+
+    version = parse_version_key(stem)
+    if version is not None:
+        stub = find_omp_stub(vault, version[0])
+        return stub.stem if stub else None
     sid8 = stem.rsplit("-", 1)[-1]
     best = None
     for p in sorted((vault / "01-raw" / "sessies").glob("raw-sessie-*.md"), reverse=True):
@@ -228,6 +260,9 @@ def enrich_stub(vault: Path, res: dict) -> None:
     if not prov or not res.get("summary"):
         return
     p = vault / "01-raw" / "sessies" / f"{prov}.md"
+    from _session_stub import read_frontmatter
+    if read_frontmatter(p).get("source_format") == "omp":
+        return
     t = p.read_text(encoding="utf-8", errors="replace")
     if "_To be compiled by /wiki._" not in t:
         return
@@ -242,6 +277,9 @@ def enrich_stub(vault: Path, res: dict) -> None:
 def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=None) -> dict:
     res = {"stem": stem, "new": [], "updated": [], "skipped": [], "ok": False}
     text = strip_text(vault, stem) if text is None else text
+    if text is None:
+        res["note"] = "OMP source is live, changed, or unavailable; version remains pending"
+        return res
     if len(text) < MIN_TEXT:
         res.update(ok=True, note=f"too small ({len(text)} chars), nothing to distil")
         return res
@@ -264,6 +302,7 @@ def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=
             continue
         if budget["left"] <= 0:
             res["skipped"].append(f"{slug} (article budget)")
+            res["over_budget"] = True
             continue
         hit = sim(vault, f"{art['title']}. {art.get('definitie', '')}")
         if hit.get("above_threshold") and hit.get("path"):
@@ -294,6 +333,9 @@ def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=
     if not dry_run:
         for s in res["new"] + res["updated"]:
             run_py(vault, "kb-normalize.py", str(wiki / f"{s}.md"), timeout=60)
+    if res.get("over_budget"):      # not marked: the next run offers the rest again
+        res["note"] = "article limit reached; transcript stays pending"
+        return res
     res["ok"] = True
     res["prov"] = prov
     return res
@@ -307,6 +349,9 @@ def distill(vault: Path, stems: list[str], deadline: dt.datetime | None = None, 
     for stem in stems:
         if deadline and dt.datetime.now() >= deadline:
             say(f"wiki-distill: deadline reached, {len(stems) - len(results)} transcripts stay pending")
+            break
+        if budget["left"] <= 0:
+            say(f"wiki-distill: article limit reached, {len(stems) - len(results)} transcripts stay pending")
             break
         t0 = time.time()
         try:
@@ -360,19 +405,23 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--pending", action="store_true", help="every transcript not yet in the .distilled watermark (newest first)")
     g.add_argument("--stems", nargs="+", help="these transcript stems")
+    ap.add_argument("--with-omp", action="store_true",
+                    help="also closed OMP sessions; their unredacted text goes to the configured model")
     ap.add_argument("--minutes", type=float, help="stop starting new transcripts after this many minutes")
     ap.add_argument("--deadline", help="HH:MM today (or tomorrow when already past): stop starting new transcripts")
     ap.add_argument("--max-articles", type=int, default=30)
     ap.add_argument("--dry-run", action="store_true", help="extract and report; write nothing, mark nothing")
     a = ap.parse_args(argv)
     vault = vault_root()
-    stems = a.stems
+    stems, unchecked = a.stems, False
+    if stems and not a.with_omp and any(s.startswith("omp:") for s in stems):
+        ap.error("an OMP session needs --with-omp: its unredacted text goes to the configured model")
     if a.pending:
-        rc, out = run_py(vault, "distill-notify.py", "--list-pending", timeout=120)
-        if rc != 0:
+        rc, out = run_py(vault, "distill-notify.py", "--list-pending", *(["--with-omp"] if a.with_omp else []), timeout=120)
+        if rc not in (0, 3):   # 3: OMP could not be checked, the archive is listed
             print("wiki-distill: cannot list pending transcripts", file=sys.stderr)
             return 1
-        stems = list(reversed(out.split()))
+        stems, unchecked = list(reversed(out.split())), rc == 3
     deadline = None
     if a.minutes:
         deadline = dt.datetime.now() + dt.timedelta(minutes=a.minutes)
@@ -383,6 +432,9 @@ def main(argv=None) -> int:
             deadline += dt.timedelta(days=1)
     out = distill(vault, stems, deadline, a.max_articles, a.dry_run)
     print(f"wiki-distill: {out['new']} new, {out['updated']} updated, {len(out['marked'])} marked, {len(out['reverted'])} reverted")
+    if unchecked:
+        print("wiki-distill: OMP could not say which sessions are closed; they stay pending", file=sys.stderr)
+        return 3
     return 0
 
 

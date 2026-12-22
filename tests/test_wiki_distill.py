@@ -143,6 +143,18 @@ class DistillTest(unittest.TestCase):
         self.assertEqual(self.marked, ["2026-11-30-s-abcd1234"])
         self.assertNotIn("_To be compiled", (self.vault / "01-raw" / "sessies" / "raw-sessie-2026-11-30-x-abcd1234.md").read_text(encoding="utf-8"))
 
+    def test_the_article_limit_marks_only_what_was_written(self):
+        W.strip_text = lambda v, s: "x" * 6000
+        titles = iter(range(100))
+        llm = lambda p, **k: {"summary": "s", "articles": [{**ART, "title": f"Onderwerp {next(titles)}"} for _ in range(2)]}
+        sim = lambda v, q: {"path": None, "score": 0.0, "above_threshold": False}
+        stems = [f"2026-11-30-s{i}-abcd1234" for i in range(3)]
+        out = W.distill(self.vault, stems, self.deadline, 2, False, say=lambda m: None, llm=llm, sim=sim, lint=lambda v: set())
+        self.assertEqual((out["new"], self.marked), (2, stems[:1]))
+        self.marked.clear()
+        out = W.distill(self.vault, stems, self.deadline, 1, False, say=lambda m: None, llm=llm, sim=sim, lint=lambda v: set())
+        self.assertEqual((out["new"], self.marked), (1, []))
+
     def test_a_lint_rejected_article_is_removed(self):
         W.strip_text = lambda v, s: "x" * 6000
         out = self._run(["2026-11-30-s-abcd1234"], lambda p, **k: {"summary": "s", "articles": [ART]}, lint=lambda v: {"test-onderwerp"})

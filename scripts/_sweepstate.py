@@ -388,9 +388,24 @@ def transcript_text(jsonl_path) -> str:
     of the 299 archived transcripts, together 94 MB of session content: a capture
     layer that was entirely blind rather than partly (TASK-145).
     """
+    from _omp_session import active_entry_ids, iter_active_entries, read_header
+    path = Path(jsonl_path)
+    if read_header(path) is not None:
+        _, active_ids = active_entry_ids(path)
+        omp_out = []
+        for rec in iter_active_entries(path, active_ids):
+            if rec.get("type") != "message":
+                continue
+            msg = rec.get("message")
+            if not isinstance(msg, dict) or msg.get("role") not in _ROLES:
+                continue
+            text = _block_text(msg.get("content")).strip()
+            if text:
+                omp_out.append(f"{msg['role']}: {text}")
+        return "\n\n".join(omp_out)
     out = []
     try:
-        with Path(jsonl_path).open("r", encoding="utf-8", errors="replace") as f:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:

@@ -14,6 +14,7 @@ Backfill van bestaande Claude-historie in `$VAULT/01-raw/sessies/` zodat `/wiki`
 ## Argumenten parsen
 
 - `cc`: Claude Code session history (`$HOME/.claude/projects/*.jsonl`)
+- `omp`: gesloten OMP-sessies als metadata-stub (`import-cc-history.py --source-format omp`); `wiki-distill.py --pending --with-omp` verwerkt ze
 - `claudeai <pad>`: claude.ai export bundle (`conversations.json` of `.zip`)
 - `folder <pad> [prefix]`: generieke recursieve markdown/txt-import
 - `documents <pad> [prefix]`: parse PDF/Office/image-documenten naar `05-bronnen/liteparse/` met LiteParse

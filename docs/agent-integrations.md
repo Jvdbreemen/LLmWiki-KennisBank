@@ -322,11 +322,64 @@ other one, so writing it would silently hide the user's `~/.claude/CLAUDE.md` or
 
 KennisBank installs no OMP lifecycle hooks: OMP runs only TypeScript/JavaScript
 extensions, not command hooks. Run `/skill:sessiestart` and `/skill:sessielog`
-explicitly; retrieval is an MCP pull. Named OMP profiles
-(`~/.omp/profiles/<name>/agent`) are not targeted.
+explicitly; retrieval is an MCP pull. `setup.sh` does not
+target named OMP profiles (`~/.omp/profiles/<name>/agent`).
 
 Repair is idempotent: re-run `bash setup.sh --agents omp`. A changed rule or MCP
 file is backed up once to `<file>.kbak` before it is rewritten.
+
+### Importing OMP sessions
+
+KennisBank can use closed OMP sessions as a source for the wiki. No hook does
+this; run it by hand or let the nightly pass do it:
+
+```bash
+python3 <vault>/.claude/scripts/import-cc-history.py --source-format omp --dry-run
+python3 <vault>/.claude/scripts/import-cc-history.py --source-format omp
+python3 <vault>/.claude/scripts/wiki-distill.py --pending --with-omp --minutes 60   # OMP sessions and the archive
+```
+
+`nightly-dream.py` runs the import by itself when the session store exists. The
+store is `~/.omp/agent/sessions`; the import follows `OMP_PROFILE`, `PI_PROFILE`,
+`PI_CONFIG_DIR` and `PI_CODING_AGENT_DIR`, and on Linux and macOS
+`XDG_DATA_HOME`, so it reads the sessions of one profile per run. Files of
+subagents and advisors are not imported.
+
+**Requirement:** `omp` on the PATH, version 18.14.1 or later, for
+`omp session lease`. KennisBank uses it to skip the sessions that OMP reports
+as held by a running `omp`, or could not probe. When the check fails, nothing is
+imported and the command exits with 2; a nightly run then ends as `partial`.
+Without `omp` on the PATH a nightly run skips the import and notes that.
+
+| | In the vault? |
+|---|---|
+| Session id, path of the JSONL, working directory, date | yes, in `01-raw/sessies/raw-sessie-<date>-omp-<id>.md` |
+| Number of turns that contain text, number of tool calls, model names, version in the session header | yes, in the same stub |
+| Prompts, answers, tool output, thinking | no |
+| A copy of the JSONL | no; delete it in OMP and KennisBank has no transcript to go back to |
+| Knowledge distilled from the session | yes, as wiki articles in `02-wiki/` that link to the stub |
+
+In the file name `<id>` is the session id in lower case without punctuation; the
+full id is in `source_id`.
+
+The path and the working directory are stored as they are, so they can show a
+user or project name to anyone you share the vault with.
+
+Distillation reads user and assistant text on the active branch of the session,
+and sends it to the configured model: at most 40,000 characters, sampled from
+the start, middle and end of a longer session. The text is not redacted.
+`wiki-distill.py` reads OMP sessions only with `--with-omp`. `nightly-dream.py`
+leaves them to a model on this machine: without `--cloud-omp` the cloud pass skips
+them, and so does the local pass when Ollama runs on another host, uses a cloud
+model, or when the embedder is not on this machine.
+
+A session that you continue later becomes pending again. A session with less
+than 4000 characters of text is marked as done without an article. The memory
+sweep does not read OMP sessions, so they produce wiki articles and no memories.
+
+`wiki-distill.py` writes at most 30 articles per run (`--max-articles`); sessions
+it did not get to stay pending. The start notice and `/destilleer` leave OMP
+sessions out.
 
 ## Other MCP Clients
 

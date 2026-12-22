@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""_transcript.py - mechanische helpers voor Claude Code transcript-.jsonl.
+"""_transcript.py - shared text reduction for Claude Code and OMP JSONL.
 
 Deelt de content->tekst-reductie tussen import-cc-history.py (stub-"Doel") en
 strip-transcript.py (volledige gestripte conversatie voor destillatie). Geen
@@ -35,7 +35,7 @@ def extract_text(content, include_tool_result: bool = True) -> str:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
-            if btype == "text":
+            if btype in ("text", "input_text", "output_text"):
                 parts.append(block.get("text", ""))
             elif btype == "tool_result" and include_tool_result:
                 tr = block.get("content", "")
@@ -58,6 +58,19 @@ def iter_turns(jsonl_path) -> Iterator[tuple[str, str]]:
     Fail-safe: onleesbare of kapotte regels worden overgeslagen, geen exceptie.
     """
     path = Path(jsonl_path)
+    from _omp_session import active_entry_ids, is_omp_session, iter_active_entries
+    if is_omp_session(path):
+        _, active_ids = active_entry_ids(path)
+        for rec in iter_active_entries(path, active_ids):
+            if rec.get("type") != "message":
+                continue
+            msg = rec.get("message")
+            if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+                continue
+            text = extract_text(msg.get("content"), include_tool_result=False).strip()
+            if text:
+                yield msg["role"], text
+        return
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
@@ -112,7 +125,8 @@ def _has_claude_records(jsonl_path) -> bool:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(rec, dict) and isinstance(rec.get("message"), dict):
+                if isinstance(rec, dict) and rec.get("type") in ("user", "assistant") \
+                        and isinstance(rec.get("message"), dict):
                     return True
     except OSError:
         return False

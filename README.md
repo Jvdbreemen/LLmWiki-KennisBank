@@ -73,7 +73,44 @@ Vendor memory systems (Mem0, Zep, Letta, Cognee) are powerful but cloud-shaped: 
 
 The design bias throughout: **deterministic where possible, LLM only where it adds judgment, fail-open everywhere**. A dead model never blocks a session, never loses a transcript, and never deletes verified knowledge.
 
-## Feature highlights (v0.41.0)
+## Feature highlights (v0.42.0)
+
+### New in v0.42.0
+
+The context hook that runs on every prompt is faster, and OMP sessions become a
+source for the wiki.
+
+**A faster prompt hook.** Wiki and memory vectors are now stored apart, and a
+large memory layer is first narrowed down with one bit per dimension before the
+exact comparison. On a copy of a real index of 12,829 documents the hook went
+from 771 to 135 ms (median, without the time to embed the prompt, on a machine
+that was not idle). The memory results were the same for all 1224 test
+questions. The wiki ranking does change: the expected article was in the top
+three as often as before (328 of 329), but the articles around it can differ.
+The bit step needs vectors of 2560 dimensions or more and a layer of more than
+about 2000 documents; smaller indexes are scanned exactly.
+
+**OMP sessions as a source.** `import-cc-history.py --source-format omp` and the
+nightly run import closed oh-my-pi (OMP) sessions, and `wiki-distill.py` turns
+them into wiki articles. The vault gets a stub with metadata; the transcript
+stays in OMP's own store, and a cloud pass does not read these sessions unless
+you ask for it with `--cloud-omp`. It needs `omp` 18.14.1 or later on the PATH, and the
+memory sweep does not read these sessions. `/destilleer`
+leaves them alone.
+
+**Drain a sweep backlog.** `sweep-chain.py` repeats the memory sweep until no
+transcript is waiting, does maintenance once at the end, and gives up when runs
+make no progress. You start it by
+hand, and a stop flag ends it between two runs.
+
+**Before you upgrade.** The first index run after the upgrade migrates
+`kb-index.db` to layout 3, in place and without computing embeddings again. It
+took 7 to 12 seconds on the index above and needed about 300 MB of free disk
+space for that time, roughly half of it in the temp directory. v0.41.0 can read
+a migrated index but cannot add new or changed documents to it, so do not run
+both versions on one vault. Going back to v0.41.0 needs a rebuild of the index
+with the v0.41.0 scripts: `build-kb-index.py --rebuild`. A nightly run in which
+an import fails now ends as `partial` instead of `done`.
 
 ### New in v0.41.0
 
@@ -988,6 +1025,24 @@ Fifteen behaviours are individual toggles in `kennisbank-settings.json`, managed
 | `checkpoints` | off | Auto-save a work-state stub at context compaction (PreCompact) |
 | `orientation` | off | Inject a compact vault orientation at session start |
 | `graph_retrieval` | on | Source the neighbor expansion from the weighted graph index (A/B-proven, TASK-87) |
+
+## Draining a transcript backlog
+
+One sweep run stops on its own budget and leaves the rest pending, because it shares a GPU with the embedding model that serves recall. A backlog therefore only disappears by repeating the run:
+
+```bash
+# repeat the sweep until nothing is pending
+python3 ~/KennisBank/.claude/scripts/sweep-chain.py
+
+# stop it: the chain ends AFTER the run that is busy right now
+touch ~/KennisBank/.claude/.sweep-stop
+```
+
+The stop flag deliberately takes effect between runs and never interrupts a running sweep. The watermark is append-only, so a transcript cut off halfway would mark itself swept and lose the rest of its content for good. Remove the flag again before the next chain.
+
+The chain waits rather than pushes: it sits out a sweep started elsewhere (the session-start hook launches one too, which is a missed turn and not a failure), and it holds off below `MIN_FREE_GB` free memory. It writes one line per run to `~/KennisBank/.claude/sweep-chain.log`.
+
+Each run gets an hour (`KB_SWEEP_TIME_BUDGET` overrides that) and skips maintenance; the chain runs maintenance once, after the last sweep, unless you stopped it. The chain caps that budget at half the sweep lease (`LEASE_MAX_SEC`, 14400 s): a run that outlives its lease stops refreshing it, and a second sweep can start beside it.
 
 ## Measuring your retrieval
 

@@ -16,6 +16,7 @@ FAIL-OPEN, ALTIJD: elke fout eindigt met exit 0 en injecteert niets.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import sys
@@ -49,6 +50,59 @@ def _all_stems(vault: Path) -> list[str]:
 def pending(vault: Path) -> list[str]:
     done = _read_watermark(vault)
     return [s for s in _all_stems(vault) if s not in done]
+
+
+#: Exit status of --list-pending --with-omp when OMP could not say which sessions
+#: are closed. The list then holds the archive only.
+OMP_UNCHECKED = 3
+
+
+class LeaseCheckFailed(Exception):
+    """OMP is there but did not say which sessions are in use."""
+
+
+def pending_omp(vault: Path) -> list[str]:
+    """Closed OMP session versions that still have to be distilled, oldest first.
+
+    Kept out of pending(): the start notice and /destilleer work on the archive
+    in 01-raw/transcripts, and could only mark an OMP session without reading it.
+    wiki-distill.py asks for these with --list-pending --with-omp."""
+    from _omp_session import live_session_ids, omp_available, read_header, session_fingerprint, version_key
+    from _session_stub import OMP_STUB_GLOB, read_frontmatter
+    done = _read_watermark(vault)
+    found: dict[str, tuple[int, str]] = {}
+    for stub in sorted((vault / "01-raw" / "sessies").glob(OMP_STUB_GLOB)):
+        metadata = read_frontmatter(stub)
+        session_id, source = str(metadata.get("source_id") or ""), metadata.get("source_path")
+        if metadata.get("source_format") != "omp" or not session_id or not isinstance(source, str):
+            continue
+        header, fingerprint = read_header(source), session_fingerprint(source)
+        if header is None or header["id"] != session_id or fingerprint is None:
+            print(f"[distill-notify] OMP source of {stub.name} is gone; run import-cc-history.py --source-format omp",
+                  file=sys.stderr)
+            continue
+        key = version_key(session_id, fingerprint)
+        if key not in done:
+            found[key] = (fingerprint[1], session_id)
+    if not found:
+        return []
+    if not omp_available():
+        print("[distill-notify] omp is not on the PATH; OMP sessions wait", file=sys.stderr)
+        return []
+    live = live_session_ids([session_id for _, session_id in found.values()])
+    if live is None:
+        raise LeaseCheckFailed
+    return [key for key in sorted(found, key=found.get) if found[key][1] not in live]
+
+
+def pending_with_omp(vault: Path) -> list[str]:
+    """Both queues in one, oldest day first, so an old OMP backlog does not go
+    before the sessions of today."""
+    from _omp_session import parse_version_key
+    dated = [(stem[:10], stem) for stem in pending(vault)]
+    dated += [(dt.datetime.fromtimestamp(parse_version_key(key)[2] / 1e9).date().isoformat(), key)
+              for key in pending_omp(vault)]
+    return [item for _, item in sorted(dated, key=lambda pair: pair[0])]
 
 
 def mark(vault: Path, stems: list[str]) -> int:
@@ -98,9 +152,15 @@ def main() -> int:
             print(f"[distill-notify] gemarkeerd: {n} stem(s)", file=sys.stderr)
             return 0
         if argv and argv[0] == "--list-pending":
-            for s in pending(vault):
+            status = 0
+            try:
+                stems = (pending_with_omp if "--with-omp" in argv else pending)(vault)
+            except LeaseCheckFailed:
+                print("[distill-notify] OMP lease check failed; OMP sessions wait for the next run", file=sys.stderr)
+                stems, status = pending(vault), OMP_UNCHECKED
+            for s in stems:
                 print(s)
-            return 0
+            return status
         # Alleen het SessionStart-meldpad gate-t op distill_notify. De
         # --mark/--list-pending subcommando's hierboven draaien altijd, zodat
         # /destilleer blijft werken als de melding uit staat. Fail-open: kan de

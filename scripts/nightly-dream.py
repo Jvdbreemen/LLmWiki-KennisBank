@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nightly-dream.py - one unattended nightly pass over the KennisBank: import, sweep, maintenance, wiki.
 
-  1 import       import-cc-history.py over 01-raw/transcripts (idempotent: raw-sessie stubs)
+  1 import       import-cc-history.py over Claude archives and native OMP sessions (metadata stubs)
   2 sweep        memory-sweep.py, local model first; what it did not finish goes to the cloud pass (when configured)
   3 maintenance  memory-sweep.py --maintenance-only, ONCE per night (dedupe, supersede, cluster)
   4 wiki         wiki-distill.py --pending, local model first, cloud pass for the rest (when configured)
@@ -39,20 +39,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _vaultpath import vault_root  # noqa: E402
+from _omp_session import omp_available, omp_sessions_dir  # noqa: E402
 
 CLOUD_ENDPOINTS = {"openrouter": "https://openrouter.ai/api/v1"}
 CLOUD_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY"}
 
 
 # ---------------------------------------------------------------- process helpers
-def run_script(vault: Path, script: str, args: list[str], env_extra: dict, timeout: float):
+def run_script(vault: Path, script: str, args: list[str], env_extra: dict, timeout: float, stderr: bool = True):
     """Run a vault script with a CLOSED stdin and a wall-clock cap. (rc, output); rc 124 on timeout."""
     env = {**os.environ, "KENNISBANK_VAULT": str(vault), "PYTHONIOENCODING": "utf-8", **env_extra}
     cmd = [sys.executable, "-I", str(vault / ".claude" / "scripts" / script), *args]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=max(30, timeout),
                            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return r.returncode, (r.stdout or "") + (r.stderr or "")
+        return r.returncode, (r.stdout or "") + ((r.stderr or "") if stderr else "")
     except subprocess.TimeoutExpired as ex:
         out = ex.stdout.decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else (ex.stdout or "")
         return 124, out + "\n[timeout]"
@@ -86,8 +87,27 @@ def count_pending_sweep(vault: Path) -> int:
 
 
 def count_pending_distill(vault: Path) -> int:
-    rc, out = run_script(vault, "distill-notify.py", ["--list-pending"], {}, 120)
-    return len(out.split()) if rc == 0 else -1
+    rc, out = run_script(vault, "distill-notify.py", ["--list-pending", "--with-omp"], {}, 120, stderr=False)
+    return len(out.split()) if rc == 0 else -1   # -1: not everything could be listed
+
+
+def ollama_is_here() -> bool:
+    """False when the "local" pass would send text off this machine: Ollama on
+    another host, an Ollama cloud model, which the local server passes on, or an
+    embedder elsewhere, which gets the titles for the similarity check."""
+    import _embeddings
+    import _llm
+    embedder, _, embed_endpoint, _ = _embeddings._resolve()
+    return (embedder in _embeddings.LOCAL_ONLY_PROVIDERS and _embeddings.is_local_endpoint(embed_endpoint)
+            and _embeddings.is_local_endpoint(_llm._endpoint("ollama"))
+            and not _llm.model_for("ollama").lower().endswith("cloud"))
+
+
+def without_proxy() -> dict:
+    """Env that keeps requests to this machine away from a configured proxy."""
+    name = "NO_PROXY" if os.name == "nt" else "no_proxy"
+    known = os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""
+    return {name: ",".join(filter(None, [known, "localhost", "127.0.0.1", "::1"]))}
 
 
 # ---------------------------------------------------------------- the night
@@ -107,12 +127,12 @@ def cloud_env(a) -> dict | None:
 
 
 def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sweep=count_pending_sweep,
-              pending_distill=count_pending_distill, say=print) -> dict:
+              pending_distill=count_pending_distill, local_here=ollama_is_here, say=print) -> dict:
     deadline = a.deadline_dt
     cloud = cloud_env(a)
     local_env = {"KB_LLM_PROVIDERS": "ollama", **({"KB_LLM_MODEL": a.local_model} if a.local_model else {})}
     rep = {"started": now().isoformat(timespec="seconds"), "deadline": deadline.isoformat(timespec="seconds"),
-           "cloud": bool(cloud), "phases": {}, "notes": []}
+           "cloud": bool(cloud), "phases": {}, "notes": [], "import_failed": False}
     if a.cloud_provider and not cloud:
         rep["notes"].append(f"cloud provider {a.cloud_provider} configured but its key variable is empty: no cloud pass")
 
@@ -131,7 +151,15 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
     if "import" not in a.skip and secs(deadline) > 0:
         rc, out = runner(vault, "import-cc-history.py", ["--source", str(vault / "01-raw" / "transcripts")], {}, min(900, secs(deadline)))
         rep["phases"]["import"] = f"rc={rc}"
+        rep["import_failed"] = rc != 0 and (vault / "01-raw" / "transcripts").is_dir()
         say(f"nightly-dream: import rc={rc}")
+        if omp_sessions_dir().exists() and not omp_available():
+            rep["notes"].append("OMP sessions found but omp is not on the PATH: OMP import skipped")
+        elif omp_sessions_dir().exists() and secs(deadline) > 0:
+            rc, out = runner(vault, "import-cc-history.py", ["--source-format", "omp"], {}, min(900, secs(deadline)))
+            rep["phases"]["import_omp"] = f"rc={rc}"
+            rep["import_failed"] = rep["import_failed"] or rc != 0
+            say(f"nightly-dream: OMP import rc={rc}")
 
     # 2 sweep (local, then cloud for what is left)
     if "sweep" not in a.skip:
@@ -167,15 +195,18 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
     # 4 wiki (local, then cloud for the rest)
     if "wiki" not in a.skip:
         l_end, c_end = windows(deadline)
+        local_omp = a.cloud_omp or (local_here() and not (a.local_model or "").lower().endswith("cloud"))
+        if not local_omp:
+            rep["notes"].append("the local pass would send text off this machine: OMP sessions left out (--cloud-omp includes them)")
         left = pending_distill(vault)
         if left != 0 and secs(l_end) > 60:
-            rc, out = runner(vault, "wiki-distill.py", ["--pending", "--minutes", f"{secs(l_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
-                             local_env, secs(l_end) + 600)
+            rc, out = runner(vault, "wiki-distill.py", ["--pending", *(["--with-omp"] if local_omp else []), "--minutes", f"{secs(l_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
+                             {**local_env, **(without_proxy() if local_omp and not a.cloud_omp else {})}, secs(l_end) + 600)
             rep["phases"]["wiki_local"] = f"rc={rc}: {out.strip().splitlines()[-1][:160] if out.strip() else ''}"
             say(f"nightly-dream: wiki local rc={rc}")
             left = pending_distill(vault)
         if left != 0 and cloud and c_end and secs(c_end) > 60:
-            rc, out = runner(vault, "wiki-distill.py", ["--pending", "--minutes", f"{secs(c_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
+            rc, out = runner(vault, "wiki-distill.py", ["--pending", *(["--with-omp"] if a.cloud_omp else []), "--minutes", f"{secs(c_end) / 60:.1f}", "--max-articles", str(a.max_articles)],
                              cloud, secs(c_end) + 600)
             rep["phases"]["wiki_cloud"] = f"rc={rc}: {out.strip().splitlines()[-1][:160] if out.strip() else ''}"
             say(f"nightly-dream: wiki cloud rc={rc}")
@@ -184,7 +215,7 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
 
     rep["sweep_pending_left"] = pending_sweep(vault) if "sweep" not in a.skip else None
     rep["finished"] = now().isoformat(timespec="seconds")
-    rep["status"] = "partial" if (rep.get("wiki_pending_left") or 0) > 0 or (rep.get("sweep_pending_left") or 0) > 0 else "done"
+    rep["status"] = "partial" if rep["import_failed"] or (rep.get("wiki_pending_left") or 0) != 0 or (rep.get("sweep_pending_left") or 0) > 0 else "done"
     return rep
 
 
@@ -203,6 +234,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cloud-provider", help="e.g. openrouter; none = local only")
     ap.add_argument("--cloud-model")
     ap.add_argument("--cloud-key-env", help="environment variable holding the cloud key (openrouter: OPENROUTER_API_KEY)")
+    ap.add_argument("--cloud-omp", action="store_true",
+                    help="let OMP sessions leave this machine (unredacted); default: only a model on this machine reads them")
     ap.add_argument("--sweep-max", type=int, default=20)
     ap.add_argument("--max-articles", type=int, default=30)
     ap.add_argument("--skip", nargs="*", default=[], choices=["import", "sweep", "wiki"])

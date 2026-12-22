@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -295,6 +296,13 @@ class RunSplitTest(_VaultCase):
     def test_maintenance_only_does_not_load_the_corpus_for_candidates(self):
         self.sweep._shared_corpus = lambda: self.fail("corpus loaded without transcripts")
         self.sweep.run_sweep(maintenance_only=True)
+
+    def test_maintenance_that_did_not_finish_has_its_own_status(self):
+        with mock.patch.object(self.sweep, "_model_reachable", return_value=False):
+            self.assertEqual(self.sweep.main(["--maintenance-only"]), 3)
+            self.assertEqual(self.sweep.main(["--max", "0"]), 0)   # a hook starts this one
+        with mock.patch.object(self.sweep, "_expire_pass", side_effect=ValueError("bad file")):
+            self.assertEqual(self.sweep.main(["--maintenance-only"]), 3)
 
     def test_main_accepts_the_flag(self):
         self.assertEqual(self.sweep.main(["--maintenance-only"]), 0)

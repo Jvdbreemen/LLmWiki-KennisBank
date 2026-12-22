@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""strip-transcript.py - strip een Claude Code transcript-.jsonl tot platte
-conversatietekst (alleen user+assistant), zodat een groot transcript subagent-
+"""strip-transcript.py - strip Claude Code, Codex, Copilot, or OMP JSONL to
+plain user+assistant conversation text, so large transcripts can be distilled.
 verteerbaar wordt voor /destilleer. Thinking, tool_use, tool_result en
 isSidechain-turns vallen weg; dat scheelt in de praktijk ~10x (een transcript
 van ~12 MB zakt naar een paar honderd KB).
@@ -8,8 +8,8 @@ van ~12 MB zakt naar een paar honderd KB).
 Gebruik:
   strip-transcript.py <pad-of-stem> [-o OUT]
 
-<pad-of-stem>: een pad naar een .jsonl, of een bare stem die tegen
-  $VAULT/01-raw/transcripts/<stem>.jsonl wordt geresolveerd.
+<pad-of-stem>: a direct .jsonl path, or a bare stem resolved against
+  $VAULT/01-raw/transcripts/<stem>.jsonl. OMP sessions use their direct path.
 Zonder -o gaat de output naar stdout (pipe-vriendelijk; schrijf zelf naar een
 scratch-bestand, niet naar de vault - de raw-sessie-stubs blijven de index).
 """
@@ -43,10 +43,10 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     ap = argparse.ArgumentParser(
-        description="Strip een Claude Code transcript-.jsonl tot platte tekst.")
+        description="Strip a supported session JSONL to active-branch user/assistant text.")
     ap.add_argument(
         "transcript",
-        help="pad naar een .jsonl, of een bare stem (resolvet tegen 01-raw/transcripts/)")
+        help="path to a .jsonl or a bare stem (resolved against 01-raw/transcripts/)")
     ap.add_argument("-o", "--out", help="schrijf naar bestand i.p.v. stdout")
     args = ap.parse_args(argv)
 

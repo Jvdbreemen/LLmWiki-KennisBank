@@ -537,7 +537,7 @@ These are invoked by the Claude Code harness on UserPromptSubmit (synchronously,
   - **Location**: [import-chatgpt-export.py](../../scripts/import-chatgpt-export.py)
 
 - **import-cc-history.py** (~343 lines)
-  - Import Claude Code session history.
+  - Import Claude Code session history, or OMP sessions as metadata stubs (`--source-format omp`).
   - **Location**: [import-cc-history.py](../../scripts/import-cc-history.py)
 
 - **import-folder.py**
