@@ -43,6 +43,7 @@ class Fake:
         self.sweep_pending, self.distill_pending = sweep_pending, distill_pending
         self.local_sweep_clears, self.local_wiki_clears = local_sweep_clears, local_wiki_clears
         self.now = T0
+        self.here = True
 
     def runner(self, vault, script, a, env, timeout):
         local = env.get("KB_LLM_PROVIDERS") == "ollama"
@@ -57,7 +58,8 @@ class Fake:
 
     def run(self, ns, now=None):
         return N.run_night(Path("."), ns, runner=self.runner, now=lambda: now or self.now,
-                           pending_sweep=lambda v: self.sweep_pending, pending_distill=lambda v: self.distill_pending, say=lambda m: None)
+                           pending_sweep=lambda v: self.sweep_pending, pending_distill=lambda v: self.distill_pending,
+                           local_here=lambda: self.here, say=lambda m: None)
 
     def scripts(self):
         return [c[0] + (" --maintenance-only" if "--maintenance-only" in c[1] else "") for c in self.calls]
@@ -101,6 +103,26 @@ class NightTest(unittest.TestCase):
             local, cloud = [c[1] for c in f.calls if c[0] == "wiki-distill.py"]
             self.assertIn("--with-omp", local)
             self.assertEqual("--with-omp" in cloud, wanted)
+
+    def test_a_model_elsewhere_gets_no_omp_session_unasked(self):
+        for here, kw, wanted in ((False, {}, False), (False, {"cloud_omp": True}, True),
+                                 (True, {"local_model": "m:120b-cloud"}, False)):
+            f = Fake()
+            f.here = here
+            rep = f.run(args(**kw))
+            local = [c[1] for c in f.calls if c[0] == "wiki-distill.py"][0]
+            self.assertEqual(("--with-omp" in local, any("left out" in n for n in rep["notes"])), (wanted, not wanted))
+
+    def test_ollama_is_here_reads_the_real_configuration(self):
+        for env, here in (({"KB_LLM_ENDPOINT": "http://localhost:11434", "KB_LLM_MODEL": "m"}, True),
+                          ({"KB_LLM_ENDPOINT": "http://192.0.2.7:11434", "KB_LLM_MODEL": "m"}, False),
+                          ({"KB_LLM_ENDPOINT": "http://localhost:11434", "KB_LLM_MODEL": "m:cloud"}, False)):
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(N.ollama_is_here(), here)
+
+    def test_a_queue_that_could_not_be_listed_makes_the_night_partial(self):
+        f = Fake(distill_pending=-1, local_wiki_clears=False)
+        self.assertEqual(f.run(args(cloud_provider=None))["status"], "partial")
 
     def test_a_warning_is_not_counted_as_a_transcript(self):
         done = subprocess.CompletedProcess([], 0, stdout="", stderr="[distill-notify] OMP source is gone")

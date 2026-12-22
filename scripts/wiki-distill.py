@@ -406,7 +406,7 @@ def main(argv=None) -> int:
     g.add_argument("--pending", action="store_true", help="every transcript not yet in the .distilled watermark (newest first)")
     g.add_argument("--stems", nargs="+", help="these transcript stems")
     ap.add_argument("--with-omp", action="store_true",
-                    help="with --pending: also closed OMP sessions; their text goes to the configured model")
+                    help="also closed OMP sessions; their unredacted text goes to the configured model")
     ap.add_argument("--minutes", type=float, help="stop starting new transcripts after this many minutes")
     ap.add_argument("--deadline", help="HH:MM today (or tomorrow when already past): stop starting new transcripts")
     ap.add_argument("--max-articles", type=int, default=30)
@@ -414,9 +414,11 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     vault = vault_root()
     stems = a.stems
+    if stems and not a.with_omp and any(s.startswith("omp:") for s in stems):
+        ap.error("an OMP session needs --with-omp: its unredacted text goes to the configured model")
     if a.pending:
         rc, out = run_py(vault, "distill-notify.py", "--list-pending", *(["--with-omp"] if a.with_omp else []), timeout=120)
-        if rc != 0:
+        if rc not in (0, 3):   # 3: OMP could not be checked, the archive is listed
             print("wiki-distill: cannot list pending transcripts", file=sys.stderr)
             return 1
         stems = list(reversed(out.split()))

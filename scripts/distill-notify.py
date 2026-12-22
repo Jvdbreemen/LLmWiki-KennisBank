@@ -52,13 +52,22 @@ def pending(vault: Path) -> list[str]:
     return [s for s in _all_stems(vault) if s not in done]
 
 
+#: Exit status of --list-pending --with-omp when OMP could not say which sessions
+#: are closed. The list then holds the archive only.
+OMP_UNCHECKED = 3
+
+
+class LeaseCheckFailed(Exception):
+    """OMP is there but did not say which sessions are in use."""
+
+
 def pending_omp(vault: Path) -> list[str]:
     """Closed OMP session versions that still have to be distilled, oldest first.
 
     Kept out of pending(): the start notice and /destilleer work on the archive
     in 01-raw/transcripts, and could only mark an OMP session without reading it.
     wiki-distill.py asks for these with --list-pending --with-omp."""
-    from _omp_session import live_session_ids, read_header, session_fingerprint, version_key
+    from _omp_session import live_session_ids, omp_available, read_header, session_fingerprint, version_key
     from _session_stub import OMP_STUB_GLOB, read_frontmatter
     done = _read_watermark(vault)
     found: dict[str, tuple[int, str]] = {}
@@ -77,10 +86,12 @@ def pending_omp(vault: Path) -> list[str]:
             found[key] = (fingerprint[1], session_id)
     if not found:
         return []
+    if not omp_available():
+        print("[distill-notify] omp is not on the PATH; OMP sessions wait", file=sys.stderr)
+        return []
     live = live_session_ids([session_id for _, session_id in found.values()])
     if live is None:
-        print("[distill-notify] OMP lease check failed; OMP sessions wait for the next run", file=sys.stderr)
-        return []
+        raise LeaseCheckFailed
     return [key for key in sorted(found, key=found.get) if found[key][1] not in live]
 
 
@@ -141,9 +152,15 @@ def main() -> int:
             print(f"[distill-notify] gemarkeerd: {n} stem(s)", file=sys.stderr)
             return 0
         if argv and argv[0] == "--list-pending":
-            for s in (pending_with_omp if "--with-omp" in argv else pending)(vault):
+            status = 0
+            try:
+                stems = (pending_with_omp if "--with-omp" in argv else pending)(vault)
+            except LeaseCheckFailed:
+                print("[distill-notify] OMP lease check failed; OMP sessions wait for the next run", file=sys.stderr)
+                stems, status = pending(vault), OMP_UNCHECKED
+            for s in stems:
                 print(s)
-            return 0
+            return status
         # Alleen het SessionStart-meldpad gate-t op distill_notify. De
         # --mark/--list-pending subcommando's hierboven draaien altijd, zodat
         # /destilleer blijft werken als de melding uit staat. Fail-open: kan de

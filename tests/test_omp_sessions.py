@@ -3,6 +3,8 @@
 No OMP install, no model, no network: the session store is a temp dir and the lease check is patched."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -71,7 +73,8 @@ class Base(unittest.TestCase):
         return sorted(self.stubs.glob("*.md")) if self.stubs.exists() else []
 
     def pending(self, live=frozenset()):
-        with mock.patch.object(omp, "live_session_ids", return_value=None if live is None else set(live)) as self.lease:
+        with mock.patch.object(omp, "live_session_ids", return_value=None if live is None else set(live)) as self.lease, \
+                mock.patch.object(omp, "omp_available", return_value=True):
             return notify.pending_omp(self.vault)
 
 
@@ -107,17 +110,36 @@ class ReaderTest(Base):
     def test_the_xdg_store_is_used_on_linux_only_when_it_exists(self):
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("OMP_", "PI_"))}
         clean["XDG_DATA_HOME"] = str(self.tmp)
-        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(omp.sys, "platform", "linux"):
-            self.assertNotIn(self.tmp, omp.omp_sessions_dir().parents)
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(omp.sys, "platform", "linux"), \
+                mock.patch.object(omp.Path, "home", return_value=self.tmp / "home"):
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "home" / ".omp" / "agent" / "sessions")
             (self.tmp / "omp").mkdir()
             self.assertEqual(omp.omp_sessions_dir(), self.tmp / "omp" / "sessions")
-            os.environ["PI_CONFIG_DIR"] = str(self.tmp / "elsewhere")
+            os.environ["PI_CONFIG_DIR"] = "elsewhere"
             self.assertEqual(omp.omp_sessions_dir(), self.tmp / "omp" / "sessions")
             os.environ["PI_CODING_AGENT_DIR"] = str(self.tmp / "agent")
             self.assertEqual(omp.omp_sessions_dir(), self.tmp / "agent" / "sessions")
             del os.environ["PI_CODING_AGENT_DIR"]
             with mock.patch.object(omp.sys, "platform", "win32"):
-                self.assertEqual(omp.omp_sessions_dir(), self.tmp / "elsewhere" / "agent" / "sessions")
+                self.assertEqual(omp.omp_sessions_dir(), self.tmp / "home" / "elsewhere" / "agent" / "sessions")
+
+    def test_a_read_error_is_not_the_end_of_the_session(self):
+        real = Path.open
+
+        class Broken:
+            def __init__(self, stream): self.stream = stream
+            def __enter__(self): return self
+            def __exit__(self, *a): self.stream.close()
+            def __iter__(self):
+                for number, line in enumerate(self.stream):
+                    if number == 4:
+                        raise OSError("read error")
+                    yield line
+        with mock.patch.object(Path, "open", lambda p, *a, **k: Broken(real(p, *a, **k))):
+            with self.assertRaises(OSError):
+                self.said()
+            with self.assertRaises(OSError):
+                omp.active_entry_ids(self.session)
 
     def test_a_broken_line_is_skipped(self):
         with self.session.open("a", encoding="utf-8") as f:
@@ -130,12 +152,12 @@ class ReaderTest(Base):
         self.assertEqual(list(_transcript.iter_turns(self.session)), [("user", "hello")])
 
     def test_store_location_follows_the_environment(self):
-        clean = {k: v for k, v in os.environ.items() if k not in ("OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR")}
-        clean["PI_CONFIG_DIR"] = str(self.tmp)
-        with mock.patch.dict(os.environ, clean, clear=True):
-            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "agent" / "sessions")
+        clean = {k: v for k, v in os.environ.items() if k not in ("OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME")}
+        clean["PI_CONFIG_DIR"] = "/conf"   # under the home directory all the same
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(omp.Path, "home", return_value=self.tmp):
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "conf" / "agent" / "sessions")
             os.environ["OMP_PROFILE"] = "work"
-            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "profiles" / "work" / "agent" / "sessions")
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "conf" / "profiles" / "work" / "agent" / "sessions")
 
 
 class LeaseTest(unittest.TestCase):
@@ -211,6 +233,15 @@ class ImportTest(Base):
         self.assertEqual(self.found(), [path])
         self.assertIn("my own note", path.read_text(encoding="utf-8"))
         self.assertEqual(stub.read_frontmatter(path)["turns_user"], 1)
+
+    def test_a_write_that_is_cut_off_leaves_the_old_stub(self):
+        self.run_import()
+        path, = self.found()
+        before = path.read_bytes()
+        self.write(records() + [msg("n", "d", "user", "More.")])
+        with mock.patch.object(imp.os, "replace", side_effect=OSError("cut off")):
+            self.run_import()
+        self.assertEqual((self.found(), path.read_bytes()), ([path], before))
 
     def test_an_unchanged_session_is_not_read_again(self):
         self.run_import()
@@ -292,11 +323,26 @@ class PendingTest(Base):
         self.assertEqual(self.pending(live={SID}), [])
 
     def test_a_failed_lease_check_offers_nothing_and_marks_nothing(self):
-        self.assertEqual(self.pending(live=None), [])
+        with self.assertRaises(notify.LeaseCheckFailed):
+            self.pending(live=None)
         self.assertEqual(len(self.pending()), 1)
 
     def test_the_archive_queue_and_the_notice_leave_omp_out(self):
         self.assertEqual(notify.pending(self.vault), [])
+
+    def test_a_failed_check_still_lists_the_archive(self):
+        tdir = self.vault / "01-raw" / "transcripts"
+        tdir.mkdir(parents=True)
+        (tdir / "2026-01-01-p-aaaa1111.jsonl").write_text("{}\n", encoding="utf-8")
+        for there, code in ((True, 3), (False, 0)):
+            out = io.StringIO()
+            with mock.patch.object(omp, "live_session_ids", return_value=None), \
+                    mock.patch.object(omp, "omp_available", return_value=there), \
+                    mock.patch.object(notify, "vault_root", return_value=self.vault), \
+                    mock.patch.object(sys, "argv", ["x", "--list-pending", "--with-omp"]), \
+                    mock.patch.object(sys, "stdin", io.StringIO()), contextlib.redirect_stdout(out):
+                self.assertEqual(notify.main(), code)
+            self.assertEqual(out.getvalue().split(), ["2026-01-01-p-aaaa1111"])
 
     def test_the_joint_queue_is_ordered_by_day(self):
         tdir = self.vault / "01-raw" / "transcripts"
@@ -304,7 +350,8 @@ class PendingTest(Base):
         for day in ("2026-01-01", "2026-12-01"):
             (tdir / f"{day}-p-aaaa1111.jsonl").write_text("{}\n", encoding="utf-8")
         os.utime(self.session, (1782000000, 1782000000))   # June 2026
-        with mock.patch.object(omp, "live_session_ids", return_value=set()):
+        with mock.patch.object(omp, "live_session_ids", return_value=set()), \
+                mock.patch.object(omp, "omp_available", return_value=True):
             queue = notify.pending_with_omp(self.vault)
         self.assertEqual([q[:4] for q in queue], ["2026", "omp:", "2026"])
 
@@ -341,6 +388,15 @@ class DistilTest(Base):
         self.assertIsNone(self.text({SID}))
         self.assertIsNone(self.text(None))
         self.assertIsNone(self.text(set(), {SID}))
+
+    def test_naming_a_session_is_not_enough_to_send_it(self):
+        with mock.patch.object(wiki, "distill") as distill, contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            distill.return_value = {"new": 0, "updated": 0, "marked": [], "reverted": []}
+            with self.assertRaises(SystemExit):
+                wiki.main(["--stems", self.key])
+            distill.assert_not_called()
+            self.assertEqual(wiki.main(["--stems", self.key, "--with-omp"]), 0)
 
     def test_a_changed_file_stays_pending(self):
         self.write(records()[:3])

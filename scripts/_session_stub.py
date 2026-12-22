@@ -13,6 +13,12 @@ from pathlib import Path
 #: 1858 stubs with a cold file cache, inside a session-start hook.
 OMP_STUB_GLOB = "raw-sessie-*-omp-*.md"
 
+
+def omp_stub_suffix(session_id: str) -> str:
+    """The part of an OMP stub's file name that comes from the session id."""
+    return re.sub(r"[^a-z0-9]", "", session_id.lower())
+
+
 _KEY_VALUE = re.compile(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$")
 
 
@@ -53,7 +59,7 @@ def find_omp_stub(vault: str | Path, session_id: str) -> Path | None:
     directory = Path(vault) / "01-raw" / "sessies"
     best: tuple[int, Path] | None = None
     try:
-        candidates = directory.glob(OMP_STUB_GLOB)
+        candidates = directory.glob(f"raw-sessie-*-omp-{omp_stub_suffix(session_id)}.md")
         for path in candidates:
             metadata = read_frontmatter(path)
             if metadata.get("source_format") != "omp" or str(metadata.get("source_id")) != session_id:

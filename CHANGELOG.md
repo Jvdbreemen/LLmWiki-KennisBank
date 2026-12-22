@@ -35,8 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wiki articles and no memories.
   **What leaves the machine** is what already did for Claude Code sessions: `wiki-distill.py` sends the text of the
   session (at most 40,000 characters, sampled from a longer one) to the model that is configured, and only with
-  `--with-omp`. The cloud pass of `nightly-dream.py` leaves OMP sessions out unless it runs with `--cloud-omp`; the text
-  is not redacted first.
+  `--with-omp`. `nightly-dream.py` lets only a model on this machine read OMP sessions, unless it runs with
+  `--cloud-omp`; Ollama on another host and Ollama's own cloud models count as elsewhere. The text is not redacted first.
   Tests: `tests/test_omp_sessions.py`; it needs no OMP, no model and no network.
 
 - **`scripts/sweep-chain.py` repeats the memory sweep until the transcript backlog is empty.** One run stops on its own
@@ -298,7 +298,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marked them as done. It now stops at the limit, and a transcript that was cut off halfway stays pending.
 
 - **A nightly run whose import fails is reported as `partial`** (exit 2). It used to end as `done` when nothing else
-  was left. A vault without `01-raw/transcripts` is not a failure.
+  was left. A vault without `01-raw/transcripts` is not a failure. A queue that could not be listed completely also
+  gives `partial` now.
+
+- **`memory-sweep.py --maintenance-only` ends with status 3 when a pass failed or the model was away.** It used to end
+  with 0, so the nightly run retried its maintenance in the cloud only after a timeout. With `--cloud-provider` set, that retry
+  now follows a failure too, and the judge calls on memories then go to that provider. An ordinary sweep keeps status 0.
 
 - **The prompt hook leaves the load of a cold embedding model to the warm-up.**
   Ollama ties a model load to the client that asked for it and drops the load when that client hangs up. The hook asked

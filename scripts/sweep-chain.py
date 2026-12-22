@@ -226,7 +226,8 @@ def main() -> int:
     if (stop_flag().exists()
             or not wait_until_false(lock_busy, "the running sweep", max_sec=LOCK_MAX_WAIT_SEC)
             or not wait_until_false(low_memory, f"memory (>{MIN_FREE_GB} GB free)",
-                                    max_sec=MEMORY_MAX_WAIT_SEC, step=MEMORY_WAIT_SEC)):
+                                    max_sec=MEMORY_MAX_WAIT_SEC, step=MEMORY_WAIT_SEC)
+            or stop_flag().exists()):   # raised during the last check
         log("maintenance deferred to the next regular sweep")
         return status or unfinished()
     rc, last = run_maintenance()

@@ -246,6 +246,11 @@ def _rot_breakdown() -> "dict | None":
         return None
 
 
+#: Exit status of --maintenance-only when a pass failed or the model was away. An
+#: ordinary sweep keeps 0: hooks start it, and the next one does the maintenance.
+MAINTENANCE_INCOMPLETE = 3
+
+
 def _note_pass_failure(s: dict, key: str, exc: BaseException) -> None:
     """Record WHY a maintenance pass produced nothing.
 
@@ -786,6 +791,9 @@ def main(argv=None) -> int:
         )
     else:
         print("memory-sweep: uitgeschakeld (memory_capture=false)")
+    if "--maintenance-only" in argv and (s.get("model_unreachable") or s.get("errors")):
+        print("memory-sweep: onderhoud niet compleet", file=sys.stderr)
+        return MAINTENANCE_INCOMPLETE
     return 0
 
 
@@ -794,4 +802,4 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as e:
         print(f"memory-sweep: overgeslagen ({e})", file=sys.stderr)
-        sys.exit(0)
+        sys.exit(MAINTENANCE_INCOMPLETE if "--maintenance-only" in sys.argv else 0)

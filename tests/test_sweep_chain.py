@@ -211,6 +211,12 @@ class SweepChainTest(unittest.TestCase):
         self._pending(3, 3, 0)
         self.assertEqual(chain.main(), chain.INCOMPLETE)
 
+    def test_a_flag_raised_just_before_maintenance_is_seen(self):
+        self._patch("drain", lambda progress: progress.update(processed=3) or 0)
+        self._patch("run_maintenance", lambda: self.fail("the chain was stopped"))
+        self._patch("low_memory", lambda: chain.stop_flag().touch() or False)
+        self.assertEqual(chain.main(), 0)
+
     def test_a_flag_raised_while_waiting_for_memory_is_seen(self):
         self._patch("low_memory", lambda: chain.stop_flag().touch() or False)
         self._pending(12)

@@ -41,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _vaultpath import vault_root  # noqa: E402
 from _common import _today_iso, _utcnow_iso, print_summary, slugify  # noqa: E402
 from _transcript import extract_text, is_agent_invocation  # noqa: E402
-from _session_stub import OMP_STUB_GLOB, read_frontmatter  # noqa: E402
+from _session_stub import OMP_STUB_GLOB, omp_stub_suffix, read_frontmatter  # noqa: E402
 from _omp_session import (  # noqa: E402
     active_entry_ids, iter_active_entries, live_session_ids, omp_sessions_dir,
     read_header, session_fingerprint,
@@ -356,8 +356,7 @@ def import_omp(root: Path, out_dir: Path, args) -> int:
             if not quiet:
                 print(f"[skip] {path.name}: in use or changed during the import; next run")
             continue
-        suffix = re.sub(r"[^a-z0-9]", "", session_id.lower())
-        target = out_dir / f"raw-sessie-{meta['date']}-omp-{suffix}.md"
+        target = out_dir / f"raw-sessie-{meta['date']}-omp-{omp_stub_suffix(session_id)}.md"
         body = render_omp_body(meta)
         try:
             if session_id in stubs:
@@ -368,8 +367,13 @@ def import_omp(root: Path, out_dir: Path, args) -> int:
                 raise OSError("a stub of another session has this name")
             if not args.dry_run:
                 out_dir.mkdir(parents=True, exist_ok=True)
-                target.write_text(render_omp_frontmatter(meta, fingerprint, imported_at) + body, encoding="utf-8")
+                # Beside the target and then in its place: an import that is cut off
+                # must not leave half a stub where someone wrote notes.
+                part = target.with_suffix(".tmp")
+                part.write_text(render_omp_frontmatter(meta, fingerprint, imported_at) + body, encoding="utf-8")
+                os.replace(part, target)
         except (OSError, IndexError) as e:
+            target.with_suffix(".tmp").unlink(missing_ok=True)
             summary["errors"] += 1
             summary["errors_detail"].append({"path": str(target), "stage": "write", "error": str(e)})
             continue
