@@ -1,0 +1,275 @@
+"""OMP (oh-my-pi) sessions as a source: read in place, import as metadata, distil a closed version.
+
+No OMP install, no model, no network: the session store is a temp dir and the lease check is patched."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from _loader import load_script
+
+import _omp_session as omp
+import _session_stub as stub
+import _sweepstate
+import _transcript
+
+imp = load_script("import-cc-history.py")
+notify = load_script("distill-notify.py")
+wiki = load_script("wiki-distill.py")
+
+SID = "01a1-Feed-0000"
+SECRET = "the abandoned branch"
+
+
+def msg(eid, parent, role, content):
+    return {"type": "message", "id": eid, "parentId": parent, "timestamp": "2026-10-21T09:00:00Z",
+            "message": {"role": role, "content": content, "model": "m1"}}
+
+
+def records(sid=SID):
+    return [
+        {"type": "title", "title": "a title slot before the header"},
+        {"type": "session", "id": sid, "version": 3, "cwd": "/home/u/proj", "timestamp": "2026-10-21T09:00:00Z"},
+        msg("a", None, "user", "How does the archive hook work?"),
+        msg("b", "a", "assistant", [{"type": "text", "text": SECRET}]),
+        msg("c", "a", "assistant", [{"type": "text", "text": "It copies the file."}, {"type": "toolCall", "name": "x"}]),
+        msg("d", "c", "user", [{"type": "text", "text": "Thanks."}]),
+    ]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="kb-omp-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.vault = self.tmp / "vault"
+        self.stubs = self.vault / "01-raw" / "sessies"
+        self.store = self.tmp / "sessions"
+        self.session = self.store / "proj" / "s.jsonl"
+        self.session.parent.mkdir(parents=True)
+        self.write(records())
+
+    def write(self, recs, path=None):
+        (path or self.session).write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+    def run_import(self, live=frozenset(), *extra):
+        argv = ["import-cc-history.py", "--source-format", "omp", "--source", str(self.store),
+                "--vault", str(self.vault), *extra]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(imp, "live_session_ids", return_value=None if live is None else set(live)):
+            return imp.main()
+
+    def found(self):
+        return sorted(self.stubs.glob("*.md")) if self.stubs.exists() else []
+
+    def pending(self, live=frozenset()):
+        with mock.patch.object(omp, "live_session_ids", return_value=None if live is None else set(live)) as self.lease:
+            return notify.pending_omp(self.vault)
+
+
+class ReaderTest(Base):
+    def test_only_the_active_branch_is_read(self):
+        self.assertEqual([t for _, t in _transcript.iter_turns(self.session)],
+                         ["How does the archive hook work?", "It copies the file.", "Thanks."])
+        for text in (_transcript.strip_to_text(self.session), _sweepstate.transcript_text(self.session)):
+            self.assertIn("It copies the file.", text)
+            self.assertNotIn(SECRET, text)
+
+    def test_a_parent_cycle_ends(self):
+        self.write([records()[1], msg("a", "b", "user", "x"), msg("b", "a", "user", "y")])
+        self.assertEqual(omp.active_entry_ids(self.session)[1], {"a", "b"})
+
+    def said(self):
+        return [t for _, t in _transcript.iter_turns(self.session)]
+
+    def test_an_entry_beside_the_branch_names_the_leaf(self):
+        side = msg("z", "b", "assistant", "beside")
+        self.write(records() + [{**side, "activeLeafId": "d"}])
+        self.assertEqual(self.said()[-1], "Thanks.")
+        self.write(records() + [{**side, "activeLeafId": "missing"}])
+        self.assertEqual(self.said()[-1], "Thanks.")
+        self.write(records() + [{**side, "activeLeafId": None}])
+        self.assertEqual(self.said(), [])
+
+    def test_the_first_file_format_is_one_chain(self):
+        old = [{k: v for k, v in m.items() if k not in ("id", "parentId")} for m in records()[2:]]
+        self.write([{"type": "session", "id": SID}] + old)
+        self.assertEqual(len(self.said()), 4)
+
+    def test_the_xdg_store_is_used_on_linux_only_when_it_exists(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("OMP_", "PI_"))}
+        clean["XDG_DATA_HOME"] = str(self.tmp)
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(omp.sys, "platform", "linux"):
+            self.assertNotIn(self.tmp, omp.omp_sessions_dir().parents)
+            (self.tmp / "omp").mkdir()
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "omp" / "sessions")
+            with mock.patch.object(omp.sys, "platform", "win32"):
+                self.assertNotIn(self.tmp, omp.omp_sessions_dir().parents)
+
+    def test_a_broken_line_is_skipped(self):
+        with self.session.open("a", encoding="utf-8") as f:
+            f.write("{broken\n")
+        self.assertEqual(len(list(_transcript.iter_turns(self.session))), 3)
+
+    def test_a_claude_transcript_is_not_an_omp_session(self):
+        self.write([{"type": "user", "message": {"role": "user", "content": "hello"}}])
+        self.assertFalse(omp.is_omp_session(self.session))
+        self.assertEqual(list(_transcript.iter_turns(self.session)), [("user", "hello")])
+
+    def test_store_location_follows_the_environment(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR")}
+        clean["PI_CONFIG_DIR"] = str(self.tmp)
+        with mock.patch.dict(os.environ, clean, clear=True):
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "agent" / "sessions")
+            os.environ["OMP_PROFILE"] = "work"
+            self.assertEqual(omp.omp_sessions_dir(), self.tmp / "profiles" / "work" / "agent" / "sessions")
+
+
+class LeaseTest(unittest.TestCase):
+    def check(self, returncode=0, stdout="", which="omp"):
+        with mock.patch.object(omp.shutil, "which", return_value=which), \
+                mock.patch.object(omp.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=returncode, stdout=stdout)):
+            return omp.live_session_ids(["a", "b"])
+
+    def test_held_ids_are_returned(self):
+        self.assertEqual(self.check(stdout='{"held": ["b"]}'), {"b"})
+
+    def test_an_id_that_could_not_be_probed_counts_as_in_use(self):
+        self.assertEqual(self.check(stdout='{"held": [], "unknown": ["a"]}'), {"a"})
+
+    def test_a_failed_check_is_none_and_never_an_empty_set(self):
+        self.assertIsNone(self.check(which=None))
+        self.assertIsNone(self.check(returncode=1))
+        self.assertIsNone(self.check(stdout="not json"))
+        self.assertIsNone(self.check(stdout='{"held": "b"}'))
+
+
+class ImportTest(Base):
+    def test_the_stub_holds_metadata_and_no_conversation(self):
+        self.assertEqual(self.run_import(), 0)
+        path, = self.found()
+        text = path.read_text(encoding="utf-8")
+        meta = stub.read_frontmatter(path)
+        self.assertEqual((meta["source_format"], meta["source_id"]), ("omp", SID))
+        self.assertEqual(Path(meta["source_path"]), self.session.resolve())
+        self.assertEqual((meta["turns_user"], meta["turns_assistant"]), (2, 1))
+        for said in ("archive hook", "copies the file", SECRET):
+            self.assertNotIn(said, text)
+
+    def test_the_stub_name_matches_the_glob_the_readers_use(self):
+        self.run_import()
+        self.assertEqual(sorted(self.stubs.glob(stub.OMP_STUB_GLOB)), self.found())
+        self.assertEqual(stub.find_omp_stub(self.vault, SID), self.found()[0])
+
+    def test_a_second_import_adds_nothing(self):
+        self.run_import()
+        self.run_import()
+        self.assertEqual(len(self.found()), 1)
+
+    def test_subagent_and_advisor_files_are_not_sessions(self):
+        nested = self.session.parent / "s"
+        nested.mkdir()
+        self.write(records("sub-1"), nested / "agent.jsonl")
+        self.write(records("adv-1"), nested / "__advisor.jsonl")
+        self.run_import()
+        self.assertEqual(len(self.found()), 1)
+
+    def test_a_moved_session_stays_pending(self):
+        self.run_import()
+        new = self.store / "other" / "s.jsonl"
+        new.parent.mkdir()
+        self.session.rename(new)
+        self.assertEqual(self.pending(), [])
+        self.run_import()
+        self.assertEqual(len(self.found()), 1)
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_a_live_session_waits(self):
+        self.assertEqual(self.run_import(live={SID}), 0)
+        self.assertEqual(self.found(), [])
+
+    def test_a_failed_lease_check_writes_nothing_and_fails(self):
+        self.assertEqual(self.run_import(live=None), 2)
+        self.assertEqual(self.found(), [])
+
+    def test_dry_run_writes_nothing(self):
+        self.assertEqual(self.run_import(frozenset(), "--dry-run"), 0)
+        self.assertFalse(self.vault.exists())
+
+
+class PendingTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_import()
+
+    def test_a_version_is_pending_until_marked_and_again_after_a_change(self):
+        key, = self.pending()
+        self.assertTrue(omp.version_matches(self.session, key))
+        notify.mark(self.vault, [key])
+        self.assertEqual(self.pending(), [])
+        self.write(records() + [msg("e", "d", "assistant", "More.")])
+        self.assertNotIn(key, self.pending())
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_a_live_session_is_not_pending(self):
+        self.assertEqual(self.pending(live={SID}), [])
+
+    def test_a_failed_lease_check_offers_nothing_and_marks_nothing(self):
+        self.assertEqual(self.pending(live=None), [])
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_the_archive_queue_and_the_notice_leave_omp_out(self):
+        self.assertEqual(notify.pending(self.vault), [])
+
+    def test_a_distilled_history_starts_no_lease_check(self):
+        notify.mark(self.vault, self.pending())
+        self.pending()
+        self.lease.assert_not_called()
+
+    def test_stubs_of_other_clients_are_not_opened(self):
+        for i in range(5):
+            (self.stubs / f"raw-sessie-2026-10-21-topic-{i}.md").write_text("---\nsource: x\n---\n", encoding="utf-8")
+        with mock.patch.object(stub, "read_frontmatter", wraps=stub.read_frontmatter) as read:
+            self.pending()
+        self.assertEqual(read.call_count, 1)
+
+
+class DistilTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_import()
+        self.key, = self.pending()
+
+    def text(self, *live):
+        runner = lambda vault, script, src, timeout: (0, _transcript.strip_to_text(src))
+        with mock.patch.object(omp, "live_session_ids", side_effect=list(live)), \
+                mock.patch.object(wiki, "run_py", side_effect=runner):
+            return wiki.strip_text(self.vault, self.key)
+
+    def test_a_closed_version_is_read(self):
+        self.assertIn("It copies the file.", self.text(set(), set()))
+        self.assertEqual(wiki.find_stub(self.vault, self.key), self.found()[0].stem)
+
+    def test_live_reopened_or_unknown_is_not_read(self):
+        self.assertIsNone(self.text({SID}))
+        self.assertIsNone(self.text(None))
+        self.assertIsNone(self.text(set(), {SID}))
+
+    def test_a_changed_file_stays_pending(self):
+        self.write(records()[:3])
+        self.assertIsNone(self.text(set(), set()))
+        res = wiki.process_stem(self.vault, self.key, "2026-10-21", None, lambda m: None, None, None)
+        self.assertFalse(res["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

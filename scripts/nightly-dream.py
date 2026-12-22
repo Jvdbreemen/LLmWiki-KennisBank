@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nightly-dream.py - one unattended nightly pass over the KennisBank: import, sweep, maintenance, wiki.
 
-  1 import       import-cc-history.py over 01-raw/transcripts (idempotent: raw-sessie stubs)
+  1 import       import-cc-history.py over Claude archives and native OMP sessions (metadata stubs)
   2 sweep        memory-sweep.py, local model first; what it did not finish goes to the cloud pass (when configured)
   3 maintenance  memory-sweep.py --maintenance-only, ONCE per night (dedupe, supersede, cluster)
   4 wiki         wiki-distill.py --pending, local model first, cloud pass for the rest (when configured)
@@ -39,6 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _vaultpath import vault_root  # noqa: E402
+from _omp_session import omp_available, omp_sessions_dir  # noqa: E402
 
 CLOUD_ENDPOINTS = {"openrouter": "https://openrouter.ai/api/v1"}
 CLOUD_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY"}
@@ -86,7 +87,7 @@ def count_pending_sweep(vault: Path) -> int:
 
 
 def count_pending_distill(vault: Path) -> int:
-    rc, out = run_script(vault, "distill-notify.py", ["--list-pending"], {}, 120)
+    rc, out = run_script(vault, "distill-notify.py", ["--list-pending", "--with-omp"], {}, 120)
     return len(out.split()) if rc == 0 else -1
 
 
@@ -112,7 +113,7 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
     cloud = cloud_env(a)
     local_env = {"KB_LLM_PROVIDERS": "ollama", **({"KB_LLM_MODEL": a.local_model} if a.local_model else {})}
     rep = {"started": now().isoformat(timespec="seconds"), "deadline": deadline.isoformat(timespec="seconds"),
-           "cloud": bool(cloud), "phases": {}, "notes": []}
+           "cloud": bool(cloud), "phases": {}, "notes": [], "import_failed": False}
     if a.cloud_provider and not cloud:
         rep["notes"].append(f"cloud provider {a.cloud_provider} configured but its key variable is empty: no cloud pass")
 
@@ -131,7 +132,15 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
     if "import" not in a.skip and secs(deadline) > 0:
         rc, out = runner(vault, "import-cc-history.py", ["--source", str(vault / "01-raw" / "transcripts")], {}, min(900, secs(deadline)))
         rep["phases"]["import"] = f"rc={rc}"
+        rep["import_failed"] = rc != 0 and (vault / "01-raw" / "transcripts").is_dir()
         say(f"nightly-dream: import rc={rc}")
+        if omp_sessions_dir().exists() and not omp_available():
+            rep["notes"].append("OMP sessions found but omp is not on the PATH: OMP import skipped")
+        elif omp_sessions_dir().exists() and secs(deadline) > 0:
+            rc, out = runner(vault, "import-cc-history.py", ["--source-format", "omp"], {}, min(900, secs(deadline)))
+            rep["phases"]["import_omp"] = f"rc={rc}"
+            rep["import_failed"] = rep["import_failed"] or rc != 0
+            say(f"nightly-dream: OMP import rc={rc}")
 
     # 2 sweep (local, then cloud for what is left)
     if "sweep" not in a.skip:
@@ -184,7 +193,7 @@ def run_night(vault: Path, a, runner=run_script, now=dt.datetime.now, pending_sw
 
     rep["sweep_pending_left"] = pending_sweep(vault) if "sweep" not in a.skip else None
     rep["finished"] = now().isoformat(timespec="seconds")
-    rep["status"] = "partial" if (rep.get("wiki_pending_left") or 0) > 0 or (rep.get("sweep_pending_left") or 0) > 0 else "done"
+    rep["status"] = "partial" if rep["import_failed"] or (rep.get("wiki_pending_left") or 0) > 0 or (rep.get("sweep_pending_left") or 0) > 0 else "done"
     return rep
 
 

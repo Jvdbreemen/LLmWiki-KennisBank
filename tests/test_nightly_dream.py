@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -66,6 +67,39 @@ class NightTest(unittest.TestCase):
     def setUp(self):
         os.environ["OPENROUTER_API_KEY"] = "test-key"
         self.addCleanup(lambda: os.environ.pop("OPENROUTER_API_KEY", None))
+        # The developer's own OMP store must not add a call to these runs.
+        store = tempfile.TemporaryDirectory()
+        self.addCleanup(store.cleanup)
+        self.omp_store = Path(store.name) / "sessions"
+        patcher = mock.patch.object(N, "omp_sessions_dir", return_value=self.omp_store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(N, "omp_available", return_value=True)
+        self.has_omp = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_store_without_omp_is_a_note_and_not_a_failure(self):
+        self.omp_store.mkdir()
+        self.has_omp.return_value = False
+        f = Fake()
+        rep = f.run(args())
+        self.assertEqual(f.scripts().count("import-cc-history.py"), 1)
+        self.assertEqual(rep["status"], "done")
+        self.assertTrue(any("omp is not on the PATH" in n for n in rep["notes"]))
+
+    def test_an_omp_store_gets_its_own_import(self):
+        self.omp_store.mkdir()
+        f = Fake()
+        rep = f.run(args())
+        self.assertEqual([c[1] for c in f.calls if c[0] == "import-cc-history.py"][1], ("--source-format", "omp"))
+        self.assertEqual((rep["phases"]["import_omp"], rep["status"]), ("rc=0", "done"))
+
+    def test_a_failed_omp_import_makes_the_night_partial(self):
+        self.omp_store.mkdir()
+        f = Fake()
+        inner = f.runner
+        f.runner = lambda v, s, a, e, t: (2, "") if a == ["--source-format", "omp"] else inner(v, s, a, e, t)
+        self.assertEqual(f.run(args())["status"], "partial")
 
     def test_order_and_maintenance_once(self):
         f = Fake()

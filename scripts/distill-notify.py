@@ -51,6 +51,38 @@ def pending(vault: Path) -> list[str]:
     return [s for s in _all_stems(vault) if s not in done]
 
 
+def pending_omp(vault: Path) -> list[str]:
+    """Closed OMP session versions that still have to be distilled, oldest first.
+
+    Kept out of pending(): the start notice and /destilleer work on the archive
+    in 01-raw/transcripts, and could only mark an OMP session without reading it.
+    wiki-distill.py asks for these with --list-pending --with-omp."""
+    from _omp_session import live_session_ids, read_header, session_fingerprint, version_key
+    from _session_stub import OMP_STUB_GLOB, read_frontmatter
+    done = _read_watermark(vault)
+    found: dict[str, tuple[int, str]] = {}
+    for stub in sorted((vault / "01-raw" / "sessies").glob(OMP_STUB_GLOB)):
+        metadata = read_frontmatter(stub)
+        session_id, source = str(metadata.get("source_id") or ""), metadata.get("source_path")
+        if metadata.get("source_format") != "omp" or not session_id or not isinstance(source, str):
+            continue
+        header, fingerprint = read_header(source), session_fingerprint(source)
+        if header is None or header["id"] != session_id or fingerprint is None:
+            print(f"[distill-notify] OMP source of {stub.name} is gone; run import-cc-history.py --source-format omp",
+                  file=sys.stderr)
+            continue
+        key = version_key(session_id, fingerprint)
+        if key not in done:
+            found[key] = (fingerprint[1], session_id)
+    if not found:
+        return []
+    live = live_session_ids([session_id for _, session_id in found.values()])
+    if live is None:
+        print("[distill-notify] OMP lease check failed; OMP sessions wait for the next run", file=sys.stderr)
+        return []
+    return [key for key in sorted(found, key=found.get) if found[key][1] not in live]
+
+
 def mark(vault: Path, stems: list[str]) -> int:
     """Append exact de meegegeven stems aan .distilled (dedup). Markeert nooit
     de hele map: alleen de set die /destilleer daadwerkelijk verwerkte."""
@@ -98,7 +130,7 @@ def main() -> int:
             print(f"[distill-notify] gemarkeerd: {n} stem(s)", file=sys.stderr)
             return 0
         if argv and argv[0] == "--list-pending":
-            for s in pending(vault):
+            for s in pending(vault) + (pending_omp(vault) if "--with-omp" in argv else []):
                 print(s)
             return 0
         # Alleen het SessionStart-meldpad gate-t op distill_notify. De

@@ -175,7 +175,32 @@ def run_py(vault: Path, script: str, *args: str, timeout: int = 300):
     return r.returncode, r.stdout
 
 
-def strip_text(vault: Path, stem: str) -> str:
+def strip_text(vault: Path, stem: str) -> str | None:
+    from _omp_session import live_session_ids, parse_version_key, version_matches
+    from _session_stub import find_omp_stub, read_frontmatter
+
+    version = parse_version_key(stem)
+    if version is not None:
+        session_id, _, _ = version
+        stub = find_omp_stub(vault, session_id)
+        if stub is None:
+            return None
+        metadata = read_frontmatter(stub)
+        if metadata.get("source_format") != "omp" or str(metadata.get("source_id")) != session_id:
+            return None
+        source = metadata.get("source_path")
+        if not isinstance(source, str):
+            return None
+        src = Path(source)
+        live = live_session_ids([session_id])
+        if live is None or session_id in live or not version_matches(src, stem):
+            return None
+        rc, out = run_py(vault, "strip-transcript.py", str(src), timeout=300)
+        live_after = live_session_ids([session_id])
+        if rc != 0 or live_after is None or session_id in live_after or not version_matches(src, stem):
+            return None
+        return out
+
     src = vault / "01-raw" / "transcripts" / f"{stem}.jsonl"
     if not src.exists():
         return ""
@@ -184,7 +209,14 @@ def strip_text(vault: Path, stem: str) -> str:
 
 
 def find_stub(vault: Path, stem: str):
-    """raw-sessie stub of this archived transcript: source_path names the stem, else the newest one with the same sid8."""
+    """Return the provenance stub for an archived or OMP transcript version."""
+    from _omp_session import parse_version_key
+    from _session_stub import find_omp_stub
+
+    version = parse_version_key(stem)
+    if version is not None:
+        stub = find_omp_stub(vault, version[0])
+        return stub.stem if stub else None
     sid8 = stem.rsplit("-", 1)[-1]
     best = None
     for p in sorted((vault / "01-raw" / "sessies").glob("raw-sessie-*.md"), reverse=True):
@@ -228,6 +260,9 @@ def enrich_stub(vault: Path, res: dict) -> None:
     if not prov or not res.get("summary"):
         return
     p = vault / "01-raw" / "sessies" / f"{prov}.md"
+    from _session_stub import read_frontmatter
+    if read_frontmatter(p).get("source_format") == "omp":
+        return
     t = p.read_text(encoding="utf-8", errors="replace")
     if "_To be compiled by /wiki._" not in t:
         return
@@ -242,6 +277,9 @@ def enrich_stub(vault: Path, res: dict) -> None:
 def process_stem(vault, stem, today, budget, say, llm, sim, dry_run=False, text=None) -> dict:
     res = {"stem": stem, "new": [], "updated": [], "skipped": [], "ok": False}
     text = strip_text(vault, stem) if text is None else text
+    if text is None:
+        res["note"] = "OMP source is live, changed, or unavailable; version remains pending"
+        return res
     if len(text) < MIN_TEXT:
         res.update(ok=True, note=f"too small ({len(text)} chars), nothing to distil")
         return res
@@ -368,7 +406,7 @@ def main(argv=None) -> int:
     vault = vault_root()
     stems = a.stems
     if a.pending:
-        rc, out = run_py(vault, "distill-notify.py", "--list-pending", timeout=120)
+        rc, out = run_py(vault, "distill-notify.py", "--list-pending", "--with-omp", timeout=120)
         if rc != 0:
             print("wiki-distill: cannot list pending transcripts", file=sys.stderr)
             return 1
