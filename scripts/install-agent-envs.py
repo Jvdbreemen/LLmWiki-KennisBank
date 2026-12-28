@@ -763,6 +763,13 @@ import path from "node:path";
 const vault = __VAULT__;
 const scripts = __SCRIPTS__;
 const python = __PYTHON__;
+const HOOK_ENV = {
+  ...process.env,
+  KENNISBANK_VAULT: vault,
+  KB_LLM_PROVIDERS: process.env.KB_LLM_PROVIDERS || "ollama",
+  KB_LLM_MODEL: process.env.KB_LLM_MODEL || __LLM_MODEL__,
+  KB_LLM_ENDPOINT: process.env.KB_LLM_ENDPOINT || "http://localhost:11434",
+};
 const CONTEXT_MARKER = "<kennisbank-context>";
 const SYSTEM_MARKER = "<kennisbank-instructions>";
 const MAX_CONTEXT_CHARS = 12000;
@@ -856,7 +863,7 @@ async function runHook(scriptName, payload, timeoutMs, extraArgs = []) {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "ignore",
-      env: { ...process.env, KENNISBANK_VAULT: vault },
+      env: HOOK_ENV,
     });
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
@@ -894,7 +901,7 @@ async function runScript(scriptName, timeoutMs = 120000) {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
-      env: { ...process.env, KENNISBANK_VAULT: vault },
+      env: HOOK_ENV,
     });
     let timer;
     await Promise.race([
@@ -1117,6 +1124,7 @@ def _write_opencode_plugin(path: Path, vault: Path) -> Path:
         .replace("__VAULT__", json.dumps(_posix(vault)))
         .replace("__SCRIPTS__", json.dumps(_posix(vault / ".claude" / "scripts")))
         .replace("__PYTHON__", json.dumps(python_argv))
+        .replace("__LLM_MODEL__", json.dumps(KB_LLM_MODEL_DEFAULT))
     )
     _write_text(path, text)
     return path

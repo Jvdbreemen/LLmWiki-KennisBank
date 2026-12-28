@@ -17,6 +17,33 @@ Nothing is wired into a running Claude Code session yet. The next steps do that.
 
 ---
 
+## Optional: install the marketplace plugin (Claude Code and OMP)
+
+`setup.sh` wires user-level configuration. If you prefer the marketplace plugin
+surface instead, install KennisBank as a plugin from the repository:
+
+Claude Code:
+
+```
+/plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+/plugin install kennisbank@rvdbreemen-kennisbank
+```
+
+OMP:
+
+```bash
+omp plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+omp plugin install --scope user kennisbank@rvdbreemen-kennisbank
+```
+
+The plugin provides commands, skills, MCP through `bin/kb-mcp`, Claude hooks in
+`hooks/hooks.json` and the OMP extension in `omp/extension.js`. It does not
+create the vault: run `setup.sh` once as above, which writes the pointer file
+`~/.config/kennisbank/vault` that the launchers read. Restart Claude Code or
+start a new OMP session after installing so hooks and the MCP server load.
+
+---
+
 ## Step 1: Customize CLAUDE.md
 
 The vault `CLAUDE.md` is the file Claude Code reads when you open a session inside `$HOME/KennisBank/`. It still has placeholder text.
