@@ -49,16 +49,21 @@ verse context geladen.
    ```bash
    python3 "$VAULT/.claude/scripts/kb-checkpoint.py" --done
    ```
+   `--done` sluit standaard alleen checkpoints van de huidige sessie
+   (session_id of transcript-pad) plus identiteitsloze oude stubs. Voor een
+   checkpoint uit een andere sessie: geef `--session <id>` of
+   `--transcript <pad>` mee, of gebruik `--all` om alles af te sluiten.
 
 ## Modus `done`
 
-Sluit alle open checkpoints af zonder ze te laden:
+Sluit de open checkpoints van de huidige sessie af zonder ze te laden:
 ```bash
 python3 "$VAULT/.claude/scripts/kb-checkpoint.py" --done
 ```
-Gebruik dit als de werkstand inmiddels achterhaald is (werk af, of allang
-hervat). `/sessielog` doet dit ook automatisch: een geschreven sessielog
-vervangt elk ouder checkpoint.
+`--done` sluit standaard alleen checkpoints van de huidige sessie (session_id
+of transcript-pad) plus identiteitsloze oude stubs; andere sessies blijven
+open. Gebruik `--done --all` als je bewust alles wilt afsluiten. `/sessielog`
+doet hetzelfde als hierboven: het sluit de checkpoints van de huidige sessie.
 
 ## Regels
 

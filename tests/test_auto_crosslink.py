@@ -119,3 +119,98 @@ class NullSourceFileTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConceptHubRegressionTest(unittest.TestCase):
+    """TASK-257: concept nodes must not become backlinks to their extractor article."""
+
+    def setUp(self):
+        self.mod = load_script("auto-crosslink.py")
+        self.tmp = tempfile.TemporaryDirectory(prefix="kb-crosslink-hub-")
+        self.vault = Path(self.tmp.name)
+        (self.vault / "02-wiki").mkdir(parents=True)
+        self.mod.VAULT_ROOT = self.vault
+        self.addCleanup(self.tmp.cleanup)
+
+    def _article(self, name: str, body: str = "# Artikel\n\nTekst.\n") -> Path:
+        p = self.vault / "02-wiki" / name
+        p.write_text(body, encoding="utf-8")
+        return p
+
+    def _doc(self, fid: str, path: str, label: str | None = None):
+        return {"id": fid, "source_file": f"02-wiki/{path}",
+                "file_type": "document", "label": label or fid}
+
+    def _concept(self, cid: str, label: str, extractor: str):
+        return {"id": cid, "label": label, "file_type": "concept",
+                "source_file": f"02-wiki/{extractor}"}
+
+    def test_three_observed_hubs_do_not_link_to_extractor_articles(self):
+        ev = self._article("verwijderquery-vindt-alleen-wat-getagd-is.md")
+        gat = self._article("gate-op-bestaande-data.md")
+        ts = self._article("tussenstand-schrijven-tijdens-het-werk.md")
+        hits = [self._article(n) for n in (
+            "oralhistoryagent-billingblok.md",
+            "exit-codes-uitleg.md",
+            "halve-sweep.md",
+        )]
+        node_map = {
+            "doc:oralhistoryagent-billingblok": self._doc(
+                "doc:oralhistoryagent-billingblok", "oralhistoryagent-billingblok.md"),
+            "doc:exit-codes-uitleg": self._doc(
+                "doc:exit-codes-uitleg", "exit-codes-uitleg.md"),
+            "doc:halve-sweep": self._doc(
+                "doc:halve-sweep", "halve-sweep.md"),
+            # extractor articles: real document nodes
+            "doc:verwijderquery": self._doc(
+                "doc:verwijderquery", "verwijderquery-vindt-alleen-wat-getagd-is.md",
+                "Verwijderquery vindt alleen wat getagd is"),
+            "doc:gate": self._doc(
+                "doc:gate", "gate-op-bestaande-data.md", "Gate op bestaande data"),
+            "doc:tussenstand": self._doc(
+                "doc:tussenstand", "tussenstand-schrijven-tijdens-het-werk.md",
+                "Tussenstand schrijven tijdens het werk"),
+            # concept nodes carrying the source_file of the article that first named them
+            "c:oral": self._concept(
+                "c:oral", "OralHistoryAgent",
+                "verwijderquery-vindt-alleen-wat-getagd-is.md"),
+            "c:exit": self._concept(
+                "c:exit", "Exit-codes die niet betekenen wat ze lijken",
+                "gate-op-bestaande-data.md"),
+            "c:sweep": self._concept(
+                "c:sweep", "Half uitgevoerde sweep",
+                "tussenstand-schrijven-tijdens-het-werk.md"),
+        }
+        # A matching article title for the Exit-codes concept (AC #2).
+        node_map["doc:exit-codes"] = self._doc(
+            "doc:exit-codes", "exit-codes-die-niet-betekenen-wat-ze-lijken.md",
+            "Exit-codes die niet betekenen wat ze lijken")
+        links = [
+            {"source": "doc:oralhistoryagent-billingblok", "target": "c:oral",
+             "confidence_score": 0.95, "relation": "references"},
+            {"source": "doc:exit-codes-uitleg", "target": "c:exit",
+             "confidence_score": 0.95, "relation": "references"},
+            {"source": "doc:halve-sweep", "target": "c:sweep",
+             "confidence_score": 0.95, "relation": "references"},
+        ]
+        for article in hits:
+            rows = self.mod.suggestions_for_file(article, node_map, links)
+            targets = [row["path"] for row in rows]
+            for extractor in (ev, gat, ts):
+                self.assertNotIn(f"02-wiki/{extractor.name}", targets,
+                                 f"{article.name} mag niet naar extractor {extractor.name} linken")
+        # The concept that is the title of an existing article links to that article.
+        exit_rows = self.mod.suggestions_for_file(hits[1], node_map, links)
+        self.assertEqual([row["stem"] for row in exit_rows],
+                         ["exit-codes-die-niet-betekenen-wat-ze-lijken"])
+
+    def test_document_node_edges_still_work(self):
+        a = self._article("bron.md")
+        node_map = {
+            "doc:bron": self._doc("doc:bron", "bron.md"),
+            "doc:buur": self._doc("doc:buur", "buur.md"),
+        }
+        links = [{"source": "doc:bron", "target": "doc:buur",
+                  "confidence_score": 0.9, "relation": "zie_ook"}]
+        rows = self.mod.suggestions_for_file(a, node_map, links)
+        self.assertEqual([row["stem"] for row in rows], ["buur"])

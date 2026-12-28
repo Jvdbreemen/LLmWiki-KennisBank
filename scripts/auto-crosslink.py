@@ -102,12 +102,47 @@ def find_section_insert(lines: list[str]) -> tuple[int, int]:
     return -1, create_at
 
 
+def _norm_title(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def _is_document_node(node: dict) -> bool:
+    """True for an article/document node; legacy graphs without file_type count."""
+    file_type = node.get("file_type")
+    return file_type in (None, "", "document")
+
+
+def _concept_target_file(node: dict, title_to_file: dict[str, str]) -> str:
+    """Resolve a concept node to an article document only by its title.
+
+    A concept node carries the source_file of the article that first named it,
+    so pointing a neighbour at that file links unrelated articles (TASK-257).
+    When the concept label is the title of an existing article, link to that
+    article instead (AC #2); otherwise the concept yields no backlink.
+    """
+    key = _norm_title(str(node.get("label") or ""))
+    if not key:
+        return ""
+    return title_to_file.get(key, "")
+
+
 def _candidate_rows(filepath: Path, node_map: dict, links: list) -> tuple[str, set[str], list[dict]]:
     rel_path = normalize_path(str(filepath))
     own_nodes = {
         nid for nid, node in node_map.items()
         if (node.get("source_file") or "").replace("\\", "/") == rel_path
     }
+    title_to_file: dict[str, str] = {}
+    for node in node_map.values():
+        if not _is_document_node(node):
+            continue
+        source_file = str(node.get("source_file") or "").replace("\\", "/")
+        if not source_file.startswith(WIKI_DIR_PREFIX):
+            continue
+        for candidate in (node.get("label"), Path(source_file).stem):
+            key = _norm_title(str(candidate or ""))
+            if key:
+                title_to_file.setdefault(key, source_file)
     by_stem: dict[str, dict] = {}
     for link in links:
         if not isinstance(link, dict):
@@ -126,7 +161,10 @@ def _candidate_rows(filepath: Path, node_map: dict, links: list) -> tuple[str, s
         other_node = node_map.get(other_id)
         if not other_node:
             continue
-        other_file = str(other_node.get("source_file") or "").replace("\\", "/")
+        if _is_document_node(other_node):
+            other_file = str(other_node.get("source_file") or "").replace("\\", "/")
+        else:
+            other_file = _concept_target_file(other_node, title_to_file)
         if not other_file.startswith(WIKI_DIR_PREFIX) or other_file == rel_path:
             continue
         stem = Path(other_file).stem

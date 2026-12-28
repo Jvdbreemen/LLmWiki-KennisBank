@@ -83,6 +83,10 @@ idempotent-veilige installer); deze tabel is alleen referentie voor wat waar lan
    Only back up a non-skill category if it actually has drift; skip clean ones.
    The backup set provably covers every skill that step 9 will overwrite — no false safety promise.
 8. `git -C "$REPO" -c advice.detachedHead=false checkout "$LATEST"`.
+8b. Read the release's `skills/kennisbank-upgrade/SKILL.md` before deployment,
+   so new upgrade questions are not skipped by an older installed skill. Follow
+   the **Explicit recall opt-in** section below. Record `RECALL_ROUTES=enable`
+   only after an affirmative answer; otherwise use `RECALL_ROUTES=preserve`.
 9. Deploy by delegating to the installer — it is the single, idempotent-safe
    deploy mechanism (sinds v0.9.0): refresh ALL tooling (scripts/commands/skills/
    templates), register the FULL hookset in `~/.claude/settings.json`
@@ -92,7 +96,7 @@ idempotent-veilige installer); deze tabel is alleen referentie voor wat waar lan
    User-data (`CLAUDE.md`, `kennisbank-embed.json`, bestaande settings-WAARDEN)
    blijft behouden.
    ```bash
-   ( cd "$REPO" && KENNISBANK_VAULT="$VAULT" bash setup.sh --yes )
+   ( cd "$REPO" && KENNISBANK_VAULT="$VAULT" bash setup.sh --yes --recall-routes "$RECALL_ROUTES" )
    ```
    Dit vervangt de oude hand-gerolde kopie: zonder dit zou een upgrade de nieuwe
    scripts deployen maar de hooks NIET registreren en de deps NIET installeren —
@@ -117,6 +121,36 @@ idempotent-veilige installer); deze tabel is alleen referentie voor wat waar lan
 11. `git -C "$REPO" checkout -` (return to the previously checked-out branch,
     regardless of its name).
 12. Run `bash "$VAULT/.claude/scripts/doctor.sh"` and report the PASS count.
+
+## Explicit recall opt-in
+
+Ask during every actual upgrade while either explicit route is disabled or
+missing, **even when both keys already exist** (for example after migration):
+
+> Enable the new explicit source and experience recall routes? **Default: No.**
+> They retrieve raw evidence or reviewed lessons only when requested. This does
+> not enable automatic advice, capture, or index building; indexes may still
+> need preparation before a route can return results.
+
+The upgrade agent must ask this question itself: `--yes` skips terminal prompts
+and is never recall consent. No answer, Enter, or No means `preserve`, not
+"disable": retain any route the owner already enabled, and keep other routes
+off. Yes means `enable`, which changes only `source_explicit_recall` and
+`experience_explicit_recall`. If both are already on, report and preserve them
+without asking again. For an individual route choice, use `/kennisbank:settings`.
+Do not ask or configure anything during a dry-run.
+
+When resuming an upgrade started with an older skill, re-read this section after
+setup refreshes the skill. If the question has not yet been answered, ask now
+and apply an affirmative answer with the deployed `configure-recall.py --choice
+enable`; do not turn setup's default-preservation message into assumed consent.
+
+Report enabled routes separately from readiness. Check `doctor.sh` projection
+health: source requires a source index; experience requires reviewed records
+and a projection. Offer `/kennisbank:rebuild-source-index` or a separately
+authorized `experience_projection` setting plus `/kennisbank:rebuild-experience`
+when needed. Never silently grant capture/build permissions, import lessons,
+or claim an enabled but empty route is ready.
 
 ## Ensure settings and ask for missing toggles
 
@@ -155,7 +189,7 @@ enable it, suggesting the default:
 - distill_cloud_map (default OFF, temporary) - allow distill-map.py to send stripped, redacted transcripts to an explicitly chosen OpenRouter model to drain a large /destilleer backlog; switch it off again afterwards
 
 Write each choice with `python3 "$VAULT/.claude/scripts/_settings.py" set <key> <true|false>`.
-Do NOT re-ask keys that are already set. Mention afterwards that the user can
+Except for the explicit recall opt-in above, do NOT re-ask keys that are already set. Mention afterwards that the user can
 change this later with `/kennisbank:settings`.
 
 BEHAVIOUR CHANGE: after this upgrade the hook only archives when `auto_archive`

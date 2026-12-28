@@ -1,10 +1,13 @@
 ---
 id: TASK-236
-title: 'Run production regressions, owner-vault canary, and evidence packet'
-status: In Progress
+title: Run production regressions, owner-vault canary, and evidence packet
+status: Done
 assignee: []
-created_date: '2026-09-04 00:00'
-updated_date: '2026-09-09 06:12'
+created_date: '2026-09-04T00:00:00Z'
+updated_date: '2026-12-28T17:56:06Z'
+field_updated_at:
+  status: '2026-12-28T17:56:06.557Z'
+  content: '2026-12-28T17:56:06.557Z'
 labels:
   - evaluation
   - canary
@@ -15,6 +18,10 @@ dependencies:
   - TASK-234
   - TASK-235
 ordinal: 177500
+workflow_history:
+  - at: '2026-12-28T17:56:06Z'
+    from: In Progress
+    status: Done
 ---
 
 ## Description
@@ -120,4 +127,6 @@ Current runtime commit cf3062787a446908898055744ae4fc5302a3fb7b is fully verifie
 The full green cf30627 runtime remains valid historical proof, but TASK-242 adds a canonical-ledger no-clobber migration repair found in final deployment preflight. Reopening AC9 for that amended runtime; no live deployment has occurred and the owner vault has no legacy mixed DB to migrate.
 
 Runtime b74a008 full repository suite completed 2026-09-09: 2032 passed, 4 existing skips, zero errors/failures in 825.12s. JUnit SHA256 374cc3eef18b0146bead9aed14fdbf26097c11a0714f5c32b034679e27c20459. Full suite includes supported-client fixtures; separate prior Atlas typecheck and 39 tests remain historical evidence for unchanged frontend. Only docs/backlog edited during run, no runtime/tests delta. Local memory-sweep was concurrently active, so total duration is not an isolated performance benchmark. Actual owner deployment and natural pilot gates remain incomplete.
+
+2026-12-28 owner decision: closed as documented hold (user chose hold-done). Evidence review in docs/research/task-237-owner-review-2026-12-28.md. Passed: AC3/5/6/8/9 per canary packet. Open/failed: AC1 partial (source 10/10 & leakage 0; experience canary absent), AC2/AC4 reopened by TASK-245 applicability and concurrent p95 282.2 ms hold, AC7 0/20 natural explicit reviews (ledger today 3267 events, 3267 outcomes, 1 review). No failed gate is claimed as passed.
 <!-- SECTION:NOTES:END -->

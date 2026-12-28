@@ -116,11 +116,7 @@ def get(key: str, default: bool, *, vault: Path | None = None) -> bool:
     return bool(val)
 
 
-def set(key: str, value: bool) -> None:
-    """Schrijf een toggle atomisch (tempfile + os.replace). Behoudt onbekende
-    keys zodat een nieuwere store-versie niet kapot gaat op een oudere schrijver."""
-    data = _load()
-    data[key] = bool(value)
+def _write(data: dict) -> None:
     p = settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".kbset-", suffix=".tmp")
@@ -135,6 +131,40 @@ def set(key: str, value: bool) -> None:
         except OSError:
             pass
         raise
+
+
+def set(key: str, value: bool) -> None:
+    """Schrijf een toggle atomisch (tempfile + os.replace). Behoudt onbekende
+    keys zodat een nieuwere store-versie niet kapot gaat op een oudere schrijver."""
+    data = _load()
+    data[key] = bool(value)
+    _write(data)
+
+
+def load_strict() -> dict:
+    """Lees settings voor een expliciete configuratiewijziging; weiger dubieuze data."""
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Settings contain duplicate keys")
+            result[key] = value
+        return result
+
+    p = settings_path()
+    if not p.exists():
+        return {}
+    data = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    if not isinstance(data, dict):
+        raise ValueError("Settings must be a JSON object")
+    return data
+
+
+def set_many(values: dict[str, bool]) -> None:
+    """Pas één toestemmingsbesluit atomisch toe en behoud alle ongerelateerde settings."""
+    data = load_strict()
+    data.update({key: bool(value) for key, value in values.items()})
+    _write(data)
 
 
 def init() -> bool:

@@ -12,9 +12,10 @@ Twee soorten checkpoints, één state-bestand:
   Draait ALTIJD, ongeacht de toggle — wie /checkpoint typt, wil een checkpoint
   (zelfde principe als distill-notify's subcommando's).
 
-Het herstel-pad (--notify) draait bij SessionStart vóór de freshness-gate en
-meldt pending checkpoints als additionalContext. --done sluit pending
-checkpoints af (aangeroepen door /checkpoint done en door /sessielog).
+--done sluit standaard alleen checkpoints van de huidige sessie (session_id of
+transcript-pad); --all sluit alles af. Auto-stubs zonder identiteit worden niet
+aangemaakt; oudere identiteitsloze stubs zijn niet te herstellen en worden wel
+door --done afgesloten.
 
 FAIL-OPEN, ALTIJD: elke fout eindigt met exit 0. Stdlib-only (ADR-0002).
 """
@@ -82,19 +83,27 @@ def _append(vault: Path, entry: dict) -> None:
 
 
 def record_precompact(vault: Path, payload: dict) -> bool:
-    """PreCompact: schrijf een auto-stub. Gate op de checkpoints-toggle."""
+    """PreCompact: schrijf een auto-stub. Gate op de checkpoints-toggle.
+
+    Een stub zonder session_id en transcript_path is niet te herstellen en
+    niet aan een sessie toe te wijzen (TASK-256); die wordt niet aangemaakt.
+    """
     try:
         import _settings
         if not _settings.get("checkpoints", False):
             return False
     except Exception:
         return False  # toggle onleesbaar -> opt-in default: niets doen
+    sid = str(payload.get("session_id") or "").strip()
+    transcript = str(payload.get("transcript_path") or "").strip()
+    if not sid and not transcript:
+        return False
     _append(vault, {
         "type": "auto",
         "created_at": time.time(),
         "trigger": str(payload.get("trigger") or ""),
-        "session_id": str(payload.get("session_id") or ""),
-        "transcript_path": str(payload.get("transcript_path") or ""),
+        "session_id": sid,
+        "transcript_path": transcript,
         "cwd": str(payload.get("cwd") or ""),
     })
     return True
@@ -111,32 +120,83 @@ def register_manual(vault: Path, md_path: str) -> str | None:
         return f"geweigerd: {md_path} ligt niet onder {allowed}"
     if not target.is_file():
         return f"geweigerd: {md_path} bestaat niet"
-    _append(vault, {
+    sid, transcript = _current_identity()
+    entry = {
         "type": "manual",
         "created_at": time.time(),
         "path": str(target),
-    })
+    }
+    if sid:
+        entry["session_id"] = sid
+    if transcript:
+        entry["transcript_path"] = transcript
+    _append(vault, entry)
     return None
 
 
-def mark_done(vault: Path) -> int:
-    """Sluit alle pending checkpoints af. Idempotent; return aantal gesloten."""
+def _current_identity() -> tuple[str, str]:
+    """Session-id en transcript-pad uit de omgeving van de huidige client."""
+    sid = ""
+    for key in ("PI_SESSION_ID", "OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                "CLAUDE_SESSION_ID", "CODEX_SESSION_ID"):
+        value = str(os.environ.get(key) or "").strip()
+        if value:
+            sid = value
+            break
+    transcript = ""
+    for key in ("PI_SESSION_FILE", "OMP_SESSION_FILE", "CLAUDE_TRANSCRIPT_PATH",
+                "CODEX_TRANSCRIPT_PATH"):
+        value = str(os.environ.get(key) or "").strip()
+        if value:
+            transcript = value
+            break
+    return sid, transcript
+
+
+def mark_done(vault: Path, session_id: str | None = None,
+              transcript_path: str | None = None, all: bool = False) -> int:
+    """Sluit pending checkpoints af. Idempotent; return aantal gesloten.
+
+    Standaard alleen de checkpoints van de huidige sessie (session_id of
+    transcript-pad), plus oudere identiteitsloze stubs die niets te herstellen
+    hebben. all=True sluit alles af (oud gedrag, CLI --all).
+    """
     data = _load(vault)
     items = data.get("pending")
-    count = len([e for e in items if isinstance(e, dict)]) if isinstance(items, list) else 0
-    if count == 0:
+    items = [e for e in items if isinstance(e, dict)] if isinstance(items, list) else []
+    if not items:
+        return 0
+    if all:
+        selected = items
+        remaining = []
+    else:
+        sid = str(session_id or "").strip()
+        transcript = str(transcript_path or "").strip()
+        if not sid and not transcript:
+            sid, transcript = _current_identity()
+        selected = []
+        remaining = []
+        for e in items:
+            esid = str(e.get("session_id") or "").strip()
+            etp = str(e.get("transcript_path") or "").strip()
+            if not esid and not etp:
+                selected.append(e)
+            elif (sid and esid == sid) or (transcript and etp == transcript):
+                selected.append(e)
+            else:
+                remaining.append(e)
+    if not selected:
         return 0
     done = data.get("done")
     done = done if isinstance(done, list) else []
     stamp = time.time()
-    for e in items:
-        if isinstance(e, dict):
-            e["done_at"] = stamp
-            done.append(e)
-    data["pending"] = []
+    for e in selected:
+        e["done_at"] = stamp
+        done.append(e)
+    data["pending"] = remaining
     data["done"] = done[-MAX_PENDING:]
     _save(vault, data)
-    return count
+    return len(selected)
 
 
 def _describe(entry: dict) -> str:
@@ -202,7 +262,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(_describe(e))
             return 0
         if argv and argv[0] == "--done":
-            n = mark_done(vault)
+            rest = argv[1:]
+            close_all = "--all" in rest or "-a" in rest
+            sid = None
+            transcript = None
+            if "--session" in rest:
+                i = rest.index("--session")
+                sid = rest[i + 1] if i + 1 < len(rest) else ""
+            if "--transcript" in rest:
+                i = rest.index("--transcript")
+                transcript = rest[i + 1] if i + 1 < len(rest) else ""
+            n = mark_done(vault, session_id=sid, transcript_path=transcript,
+                          all=close_all)
             print(f"[kb-checkpoint] afgesloten: {n} checkpoint(s)", file=sys.stderr)
             return 0
 

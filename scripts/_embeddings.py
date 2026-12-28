@@ -534,30 +534,6 @@ def warm_async(min_interval: float = 60.0) -> None:
 
 # --- shared embedding cache (path -> {hash, text_hash, id, dim, embedding}) --
 
-#: Hoeveel entries dit proces heeft geupgraded van de oude file-hash-sleutel naar
-#: text_hash. Een migratie verandert `hash` noch `id`, dus geen enkele aanroeper
-#: kan hem aan de entry zien; zonder dit signaal blijft de upgrade in het
-#: geheugen hangen en migreert een stabiel corpus nooit. Aanroepers die de cache
-#: wegschrijven nemen migrated() op in hun schrijfconditie.
-_migrated = 0
-
-
-def _note_migration() -> None:
-    global _migrated
-    _migrated += 1
-
-
-def migrated() -> int:
-    """Aantal cache-entries dat dit proces naar text_hash heeft geupgraded."""
-    return _migrated
-
-
-def reset_migrated() -> None:
-    """Alleen voor tests: zet de teller terug."""
-    global _migrated
-    _migrated = 0
-
-
 def load_cache() -> dict:
     try:
         return json.loads(cache_file().read_text(encoding="utf-8"))
@@ -606,41 +582,9 @@ def bytes_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:HASH_HEX]
 
 
-def _legacy_bytes_hash(data: bytes) -> str:
-    """OVERGANGSMAATREGEL. De md5-sleutel van voor de sha256-overstap, 8 hex.
-
-    Dit is de enige md5 die nog in de codebase staat, en hij is geen
-    ontwerpkeuze. Hij VERIFIEERT alleen bestaande cache-entries, zodat ze
-    geupgraded kunnen worden zonder opnieuw te embedden; hij produceert nooit
-    een nieuwe identiteit. De breedte is het onderscheid: 8 tekens is
-    md5-tijdperk, 16 is sha256 -- dat maakt een entry zelfbeschrijvend zonder
-    extra veld.
-
-    Zonder dit pad kost de overstap een volledige her-embedding van het corpus:
-    gemeten ~3,1 s per document over 3981 entries, ruim drie uur lokale GPU-tijd
-    voor een uitkomst die bit-identiek is aan wat er al ligt. Met dit pad is het
-    een rehash van 2,3 seconden, verspreid over de eerstvolgende runs.
-
-    TE VERWIJDEREN (TASK-210) zodra geen enkele cache-entry nog een text_hash van
-    8 tekens draagt. Dat is te controleren zonder te raden:
-
-        python3 -c "import json,collections,pathlib,os;
-        c=json.loads(pathlib.Path(os.environ['KENNISBANK_VAULT'],
-        '.claude/embeddings-cache.json').read_text('utf-8'));
-        print(collections.Counter(len(e.get('text_hash','')) for e in c.values()))"
-
-    Staat daar alleen nog 16, dan kunnen deze functie, _legacy_file_hash en de
-    twee migratietakken in get_cached weg.
-    """
-    return hashlib.md5(data).hexdigest()[:8]
-
-
 def file_hash(path) -> str:
     return bytes_hash(Path(path).read_bytes())
 
-
-def _legacy_file_hash(path) -> str:
-    return _legacy_bytes_hash(Path(path).read_bytes())
 
 
 def doc_text(path, cap: int = EMBED_DOC_CAP) -> str:
@@ -675,9 +619,7 @@ def get_cached(path, cache: dict, recompute: bool = True):
     body-hit, because doing so would mark the entry dirty and trigger exactly
     the whole-file write this change exists to avoid.
 
-    Entries written before this change carry no `text_hash`. They fall back to
-    the old file-hash comparison once and are upgraded in place, so an existing
-    cache keeps working instead of forcing a full re-embed of the corpus.
+    Cache entries must carry a matching sha256 `text_hash`; anything else is a miss.
     """
     key = str(Path(path))
     eid = embed_id()
@@ -686,33 +628,7 @@ def get_cached(path, cache: dict, recompute: bool = True):
     th = bytes_hash(text.encode("utf-8")) if text else ""
 
     if entry and entry.get("id") == eid and entry.get("embedding"):
-        eh = entry.get("text_hash")
-        if th and eh == th:
-            return entry["embedding"]
-        # Migratie 1: text_hash uit het md5-tijdperk. De breedte verraadt hem.
-        if (recompute and text and eh and len(eh) == 8
-                and eh == _legacy_bytes_hash(text.encode("utf-8"))):
-            cache[key] = dict(entry, hash=file_hash(path), text_hash=th)
-            _note_migration()
-            return cache[key]["embedding"]
-        # Migratie 2: entry van voor text_hash bestond.
-        if "text_hash" not in entry and entry.get("hash") == _legacy_file_hash(path):
-            # Migratie: geldig volgens het oude criterium, dus de vector klopt.
-            #
-            # VERVANG de entry, muteer hem niet. Bij een in-place mutatie zijn
-            # `before` en `after` in build-embed-index.py hetzelfde dict-object,
-            # dus de wijzigingsdetectie ziet niets en save_cache wordt
-            # overgeslagen. De persistentie-gate is dan circulair: text_hash
-            # belandt alleen op schijf bij een miss, en die miss vermijden is het
-            # hele doel. Juist een stabiel corpus migreerde daardoor nooit.
-            #
-            # Bij recompute=False niet upgraden: dat pad (find-similar.py)
-            # schrijft per definitie nooit weg, dus de upgrade zou alleen de
-            # cache van de aanroeper muteren zonder ooit te landen.
-            if recompute:
-                cache[key] = dict(entry, hash=file_hash(path), text_hash=th)
-                _note_migration()
-                return cache[key]["embedding"]
+        if th and entry.get("text_hash") == th:
             return entry["embedding"]
     if not recompute:
         return None

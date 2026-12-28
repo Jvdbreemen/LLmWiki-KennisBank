@@ -213,6 +213,10 @@ geen automatische advisory, geen bron-fallback en geen hook-injectie, omdat de
 meting nee zei: experience-context tilde geblindeerde actiekeuze van 19/60 naar
 43/60, maar automatische advisories gaven twee valse waarschuwingen in tien
 ongerelateerde probes. Wiki- en memory-recall is ongewijzigd.
+Bij setup en upgrade word je één keer gevraagd of je de twee expliciete
+recall-routes wilt aanzetten (standaard Nee); onbeheerde runs bewaren bestaande
+keuzes. Aanzetten geeft alleen leesrecht; het schakelt geen automatische advies,
+capture of indexbouw in.
 
 **Een sweep-lock dat zichzelf vrijgeeft.** Een harde kill liet `sweep-launch.py`
 een uur lang weigeren te starten. Een lock waarvan de houder aantoonbaar niet

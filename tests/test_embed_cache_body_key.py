@@ -72,19 +72,15 @@ class EmbedCacheBodyKeyTest(unittest.TestCase):
         emb.get_cached(self.f, cache)
         self.assertEqual(self.calls, 2, "een andere body moet wel opnieuw")
 
-    def test_oude_cache_zonder_text_hash_migreert_zonder_herberekening(self):
-        """Een bestaande cache mag geen volledige her-embedding afdwingen.
-
-        De oude entry draagt een md5-hash; sinds de sha256-overstap is dat wat
-        "oud" betekent.
-        """
-        cache = {str(self.f): {"hash": emb._legacy_file_hash(self.f),
+    def test_entry_zonder_text_hash_is_een_miss(self):
+        """Het md5-migratiepad is weg: een entry zonder sha256-body-hash telt niet."""
+        cache = {str(self.f): {"hash": emb.file_hash(self.f),
                                "id": "testmodel:1",
                                "dim": 3, "embedding": [0.1, 0.2, 0.3]}}
         self.assertIsNotNone(emb.get_cached(self.f, cache))
-        self.assertEqual(self.calls, 0, "oude entry blijft geldig")
+        self.assertEqual(self.calls, 1, "niet-adopteerbare entry wordt opnieuw geembed")
         self.assertIn("text_hash", cache[str(self.f)],
-                      "en wordt ter plekke bijgewerkt")
+                      "de nieuwe entry krijgt een sha256-body-hash")
 
     def test_ander_model_blijft_altijd_een_miss(self):
         cache: dict = {}
@@ -98,85 +94,6 @@ class EmbedCacheBodyKeyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class EmbedCacheMigrationPersistsTest(unittest.TestCase):
-    """De migratie naar text_hash moet ook op schijf landen.
-
-    De eerste versie muteerde de entry in place. In build-embed-index.py zijn
-    `before` en `after` dan hetzelfde dict-object, dus de wijzigingsdetectie zag
-    niets en save_cache werd overgeslagen. De persistentie-gate was daarmee
-    circulair: text_hash belandde alleen op schijf bij een miss, en die miss
-    vermijden is het hele doel. Juist een stabiel corpus migreerde nooit, dus
-    bleven bestaande entries herberekenen bij elke statuswissel.
-    """
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="kb-migr-"))
-        self.f = self.tmp / "m.md"
-        self.f.write_text(
-            "---\ntype: memory\nstatus: unverified\n---\n\n" + BODY + "\n",
-            encoding="utf-8")
-        self.calls = 0
-        self._echt_embed, self._echt_id = emb.embed, emb.embed_id
-        emb.embed = self._nep_embed
-        emb.embed_id = lambda: "testmodel:1"
-        emb.reset_migrated()
-
-    def tearDown(self):
-        import shutil
-        emb.embed, emb.embed_id = self._echt_embed, self._echt_id
-        emb.reset_migrated()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _nep_embed(self, *a, **k):
-        self.calls += 1
-        return [0.1, 0.2, 0.3]
-
-    def _legacy_cache(self):
-        # Een ECHTE oude entry draagt een md5-hash. Een entry met een
-        # sha256-hash maar zonder text_hash heeft nooit bestaan: sha256 kwam
-        # pas met text_hash mee.
-        return {str(self.f): {"hash": emb._legacy_file_hash(self.f),
-                              "id": "testmodel:1",
-                              "dim": 3, "embedding": [0.1, 0.2, 0.3]}}
-
-    def test_migratie_vervangt_de_entry_zodat_de_aanroeper_hem_ziet(self):
-        cache = self._legacy_cache()
-        before = cache.get(str(self.f))
-        emb.get_cached(self.f, cache)
-        after = cache.get(str(self.f))
-        self.assertIsNot(before, after,
-                         "in-place muteren maakt de wijziging onzichtbaar")
-        self.assertNotIn("text_hash", before)
-        self.assertIn("text_hash", after)
-        self.assertEqual(self.calls, 0, "de vector klopt nog, dus niet herberekenen")
-
-    def test_migratie_meldt_zich_zodat_de_cache_wordt_weggeschreven(self):
-        cache = self._legacy_cache()
-        self.assertEqual(emb.migrated(), 0)
-        emb.get_cached(self.f, cache)
-        self.assertEqual(emb.migrated(), 1,
-                         "zonder dit signaal slaat de bouwer de cache niet op")
-
-    def test_read_only_pad_upgradet_niet(self):
-        """recompute=False schrijft per definitie nooit weg (find-similar)."""
-        cache = self._legacy_cache()
-        vec = emb.get_cached(self.f, cache, recompute=False)
-        self.assertIsNotNone(vec, "de cached vector blijft bruikbaar")
-        self.assertNotIn("text_hash", cache[str(self.f)],
-                         "geen upgrade die toch nooit landt")
-        self.assertEqual(emb.migrated(), 0)
-
-    def test_na_migratie_is_een_statuswissel_gratis(self):
-        cache = self._legacy_cache()
-        emb.get_cached(self.f, cache)          # migreert
-        self.f.write_text(
-            "---\ntype: memory\nstatus: current\n---\n\n" + BODY + "\n",
-            encoding="utf-8")
-        emb.get_cached(self.f, cache)
-        self.assertEqual(self.calls, 0,
-                         "dit is waar de hele wijziging voor bedoeld is")
 
 
 class Sha256CacheKeyTest(unittest.TestCase):
@@ -198,12 +115,10 @@ class Sha256CacheKeyTest(unittest.TestCase):
         self._echt_embed, self._echt_id = emb.embed, emb.embed_id
         emb.embed = self._nep_embed
         emb.embed_id = lambda: "testmodel:1"
-        emb.reset_migrated()
 
     def tearDown(self):
         import shutil
         emb.embed, emb.embed_id = self._echt_embed, self._echt_id
-        emb.reset_migrated()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _nep_embed(self, *a, **k):
@@ -219,39 +134,35 @@ class Sha256CacheKeyTest(unittest.TestCase):
         self.assertNotEqual(emb.bytes_hash(data),
                             hashlib.md5(data).hexdigest()[:8])
 
-    def test_md5_tijdperk_entry_migreert_zonder_te_embedden(self):
-        """De regressie die drie uur GPU zou kosten."""
+    def test_sha256_text_hash_entry_is_een_hit(self):
         body = emb.doc_text(self.f)
-        cache = {str(self.f): {
-            "hash": emb._legacy_file_hash(self.f),
-            "text_hash": emb._legacy_bytes_hash(body.encode("utf-8")),
-            "id": "testmodel:1", "dim": 3, "embedding": [0.1, 0.2, 0.3]}}
+        entry = {"hash": emb.file_hash(self.f),
+                 "text_hash": emb.bytes_hash(body.encode("utf-8")),
+                 "id": "testmodel:1", "dim": 3, "embedding": [0.1, 0.2, 0.3]}
+        cache = {str(self.f): entry}
         vec = emb.get_cached(self.f, cache)
         self.assertIsNotNone(vec)
-        self.assertEqual(self.calls, 0, "de vector klopt nog; niet herberekenen")
-        na = cache[str(self.f)]
-        self.assertEqual(len(na["text_hash"]), 16, "geupgraded naar sha256")
-        self.assertEqual(len(na["hash"]), 16)
-        self.assertEqual(emb.migrated(), 1, "zodat de bouwer de cache wegschrijft")
+        self.assertEqual(self.calls, 0, "sha256-body-hash matcht en blijft geldig")
+        self.assertIs(cache[str(self.f)], entry, "geen stille herschrijving")
 
-    def test_na_migratie_kost_een_statuswissel_niets(self):
+    def test_md5_acht_teken_entry_wordt_niet_geadopteerd(self):
+        """Het oude md5-tijdperk kent geen geldige body-identiteit meer."""
         body = emb.doc_text(self.f)
+        import hashlib
+        md5_body = hashlib.md5(body.encode("utf-8")).hexdigest()[:8]
         cache = {str(self.f): {
-            "hash": emb._legacy_file_hash(self.f),
-            "text_hash": emb._legacy_bytes_hash(body.encode("utf-8")),
+            "hash": "12345678",
+            "text_hash": md5_body,
             "id": "testmodel:1", "dim": 3, "embedding": [0.1, 0.2, 0.3]}}
         emb.get_cached(self.f, cache)
-        self.f.write_text(
-            "---\ntype: memory\nstatus: current\n---\n\n" + BODY + "\n",
-            encoding="utf-8")
-        emb.get_cached(self.f, cache)
-        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.calls, 1, "8-teken md5-sleutel matcht niet -> opnieuw")
+        self.assertEqual(len(cache[str(self.f)]["text_hash"]), 16)
 
-    def test_een_gewijzigde_body_migreert_niet_maar_herberekent(self):
-        """De migratie mag geen vector adopteren die niet bij de tekst hoort."""
+    def test_gewijzigde_body_herberekent(self):
+        """Een sha256-entry van een andere body mag niet worden geadopteerd."""
         cache = {str(self.f): {
-            "hash": emb._legacy_file_hash(self.f),
-            "text_hash": emb._legacy_bytes_hash(b"een heel andere tekst"),
+            "hash": "12345678",
+            "text_hash": emb.bytes_hash(b"een heel andere tekst"),
             "id": "testmodel:1", "dim": 3, "embedding": [0.1, 0.2, 0.3]}}
         emb.get_cached(self.f, cache)
         self.assertEqual(self.calls, 1, "oude sleutel matcht niet -> opnieuw")

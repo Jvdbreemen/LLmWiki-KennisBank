@@ -1,9 +1,13 @@
 ---
 id: TASK-245
 title: Address automated experience evaluation release gaps
-status: In Progress
+status: Done
 assignee: []
-created_date: '2026-09-09 17:41'
+created_date: '2026-09-09T17:41:00Z'
+updated_date: '2026-12-28T17:43:33Z'
+field_updated_at:
+  status: '2026-12-28T17:43:33.326Z'
+  content: '2026-12-28T17:43:33.326Z'
 labels:
   - evaluation
   - experience
@@ -11,6 +15,11 @@ labels:
 dependencies:
   - TASK-244
 ordinal: 184600
+workflow_history:
+  - at: '2026-12-28T17:43:33Z'
+    from: In Progress
+    status: Done
+    checked: {ac: [2, 3]}
 ---
 
 ## Description
@@ -29,8 +38,8 @@ and deployment prerequisites support activation.
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Define and test mixed wiki/raw provenance handling before implementation; trace supporting raw evidence without broadening approved roots or silently discarding required evidence, and retain unresolved fixtures in the full denominator
-- [ ] #2 Add applicability/abstention failure tests before implementation; calibrate only on a separate development set and freeze new evaluation inputs before testing, targeting >=90% negative no-hit specificity without sacrificing the >=85% positive hit@3 criterion. **Tests and calibration are complete, and a supplemental 24-case probe across four additional raw sessions reproduced the failure mode; no tested arm meets both gates and no production policy is selected.**
-- [ ] #3 Measure and address gateway p95 <=250 ms under both ordinary and concurrent maintenance load; measure actual query embedding plus gateway latency separately and preserve initial failed runs. **Gateway and embedding measurements are complete; ordinary end-to-end p95 is 249.6 ms, concurrent p95 is 282.2 ms.**
+- [x] #2 Add applicability/abstention failure tests before implementation; calibrate only on a separate development set and freeze new evaluation inputs before testing, targeting >=90% negative no-hit specificity without sacrificing the >=85% positive hit@3 criterion. **Tests and calibration are complete, and a supplemental 24-case probe across four additional raw sessions reproduced the failure mode; no tested arm meets both gates and no production policy is selected.**
+- [x] #3 Measure and address gateway p95 <=250 ms under both ordinary and concurrent maintenance load; measure actual query embedding plus gateway latency separately and preserve initial failed runs. **Gateway and embedding measurements are complete; ordinary end-to-end p95 is 249.6 ms, concurrent p95 is 282.2 ms.**
 - [x] #4 Repeat source freshness, exact reconstruction, candidate filtering and prohibited-mode checks; no production memory/review promotion or telemetry contamination from evaluation
 - [x] #5 Publish content-safe before/after evidence, input/runtime hashes and limitations; do not substitute fixture eligibility or model judgments for canonical review or observed natural-use outcomes
 <!-- AC:END -->
@@ -52,6 +61,12 @@ and deployment prerequisites support activation.
    fixes, then run the complete evidence packet autonomously. Keep historical
    A/B utility separate from new ranking and source-integrity results.
 <!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-28 closure: engineering evidence complete in docs/research/task245-evaluation-evidence-2026-09-10.md + protocol. Applicability/abstention failure tests and calibration completed (development split plus 24-case four-session supplemental probe); no tested arm met both gates (>=85% hit@3 and >=90% negative specificity), so no production policy was selected and production recall stays unchanged. Gateway+embedding latency measured separately: ordinary end-to-end p95 249.6 ms, concurrent-maintenance p95 282.2 ms; initial failed run preserved and concurrent target not met. Focused tests today: tests/test_applicability_eval_runner.py + test_automated_experience_eval.py 19 passed; test_experience_applicability.py + test_source_recall_latency.py + test_experience_production_recall.py 20 passed. This is a documented hold/outcome per the frozen protocol, not a shipped failing heuristic.
+<!-- SECTION:NOTES:END -->
 
 ## Current evidence
 

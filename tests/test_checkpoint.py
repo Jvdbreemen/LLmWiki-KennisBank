@@ -212,3 +212,81 @@ class CoordinatorWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionScopedDoneTest(CheckpointBase):
+    """TASK-256: --done must not close another session's pending checkpoint."""
+
+    def _stub(self, session_id: str, transcript: str):
+        self._set_toggle(True)
+        self.assertTrue(self.mod.record_precompact(self.vault, {
+            "trigger": "auto", "session_id": session_id,
+            "transcript_path": transcript}))
+
+    def test_done_closes_only_current_session(self):
+        self._stub("s1", "/tmp/one.jsonl")
+        self._stub("s2", "/tmp/two.jsonl")
+        self.assertEqual(self.mod.mark_done(self.vault, session_id="s1"), 1)
+        left = self.mod.pending(self.vault)
+        self.assertEqual([e.get("session_id") for e in left], ["s2"])
+
+    def test_done_matches_transcript_path(self):
+        self._stub("s1", "/tmp/one.jsonl")
+        self._stub("s2", "/tmp/two.jsonl")
+        self.assertEqual(
+            self.mod.mark_done(self.vault, transcript_path="/tmp/one.jsonl"), 1)
+        self.assertEqual(
+            [e.get("session_id") for e in self.mod.pending(self.vault)], ["s2"])
+
+    def test_all_keeps_old_behaviour(self):
+        self._stub("s1", "/tmp/one.jsonl")
+        self._stub("s2", "/tmp/two.jsonl")
+        self.assertEqual(self.mod.mark_done(self.vault, all=True), 2)
+        self.assertEqual(self.mod.pending(self.vault), [])
+
+    def test_stub_without_identity_is_not_created(self):
+        self._set_toggle(True)
+        self.assertFalse(self.mod.record_precompact(self.vault, {"trigger": "auto"}))
+        self.assertEqual(self.mod.pending(self.vault), [])
+
+    def test_legacy_identicom_less_pending_is_closed_by_default(self):
+        state = self.vault / ".claude" / self.mod.STATE_NAME
+        state.write_text(json.dumps({"pending": [
+            {"type": "auto", "created_at": 1.0, "trigger": "auto"},
+            {"type": "auto", "created_at": 2.0, "session_id": "other",
+             "transcript_path": "/tmp/other.jsonl"}]}), encoding="utf-8")
+        self.assertEqual(self.mod.mark_done(self.vault, session_id="s1"), 1)
+        left = self.mod.pending(self.vault)
+        self.assertEqual([e.get("session_id") for e in left], ["other"])
+
+    def test_manual_registration_carries_env_session_identity(self):
+        old = os.environ.get("PI_SESSION_ID")
+        os.environ["PI_SESSION_ID"] = "s9"
+        try:
+            md = self.vault / "01-raw" / "checkpoints" / "c.md"
+            md.write_text("x", encoding="utf-8")
+            self.assertIsNone(self.mod.register_manual(self.vault, str(md)))
+            self.assertEqual(self.mod.pending(self.vault)[0].get("session_id"), "s9")
+            self.assertEqual(self.mod.mark_done(self.vault), 1)
+        finally:
+            if old is None:
+                os.environ.pop("PI_SESSION_ID", None)
+            else:
+                os.environ["PI_SESSION_ID"] = old
+
+    def test_cli_done_accepts_session_and_all(self):
+        import subprocess
+        self._stub("s1", "/tmp/one.jsonl")
+        self._stub("s2", "/tmp/two.jsonl")
+        script = SCRIPTS / "kb-checkpoint.py"
+        env = os.environ.copy()
+        env.pop("PI_SESSION_ID", None)
+        r = subprocess.run([sys.executable, str(script), "--done", "--session", "s1"],
+                           capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([e.get("session_id") for e in self.mod.pending(self.vault)],
+                         ["s2"])
+        r = subprocess.run([sys.executable, str(script), "--done", "--all"],
+                           capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.mod.pending(self.vault), [])

@@ -209,6 +209,10 @@ automatic advisory, no source fallback and no hook injection, because the
 measurement said no: experience context lifted blinded action selection from
 19/60 to 43/60, but automatic advisories raised two false warnings in ten
 unrelated probes. Wiki and memory recall is unchanged.
+During setup and upgrade you are asked once whether to enable the two explicit
+recall routes (default No); unattended runs preserve existing choices. Enabling
+the routes only grants read access; it does not enable automatic advice,
+capture, or index building.
 
 **A sweep lock that frees itself.** A hard kill left `sweep-launch.py` refusing
 to start for an hour. A lock whose holder provably no longer exists is now

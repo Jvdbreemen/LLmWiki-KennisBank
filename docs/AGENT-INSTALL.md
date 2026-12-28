@@ -18,6 +18,15 @@ not hand-copy files. It is idempotent: re-running repairs a broken install and
 preserves user data (`CLAUDE.md`, settings values, existing hooks that are not
 KennisBank's).
 
+During an upgrade, **ask whether to enable the two new explicit recall routes**
+(default No), even if their settings already exist as false. Follow the
+`kennisbank-upgrade` skill and pass `--recall-routes enable` only for an affirmative
+answer, otherwise `--recall-routes preserve`. `--yes` is installation consent,
+not recall consent. The interactive installer asks too; unattended runs preserve
+choices without waiting for input. Already enabled routes stay enabled on No.
+This enables reads only, not automatic advice, capture, or index building.
+Report index readiness separately and offer any missing preparation explicitly.
+
 Three rules that prevent the most common breakage:
 
 1. **Never assume the vault path.** Resolve in this order:

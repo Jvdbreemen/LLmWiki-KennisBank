@@ -11,7 +11,8 @@
 #   bash setup.sh -h                    # toon usage
 #
 # Flags:
-#   -y, --yes          beantwoord alle prompts met ja
+#   -y, --yes          install non-interactively; preserve recall consent
+#   --recall-routes MODE  enable or preserve the optional explicit recall routes
 #   --no-commands      sla het kopiëren van commands over (heeft voorrang op --yes)
 #   --no-skill         sla het kopiëren van de autoresearch skill over (heeft voorrang op --yes)
 #   --no-hooks         sla het registreren van de retrieval-hooks over (heeft voorrang op --yes)
@@ -43,13 +44,15 @@ AGENTS_SET=0
 SKIP_MODEL_CHECK=0
 SKIP_DOCTOR=0
 ALLOW_WSL=0
+RECALL_ROUTES=""
 
 usage() {
   cat <<'USAGE'
 Usage: bash setup.sh [opties]
 
 Opties:
-  -y, --yes          beantwoord alle prompts met ja (niet-interactief)
+  -y, --yes          install non-interactively; does NOT opt into recall
+  --recall-routes MODE  enable|preserve (interactive default: ask, unattended: preserve)
   --no-commands      sla het kopiëren van commands over
   --no-skill         sla het kopiëren van de skills (autoresearch, kennisbank-upgrade, kennisbank-contribute) over
   --no-hooks         sla het registreren van de retrieval-hooks in ~/.claude/settings.json over
@@ -97,6 +100,14 @@ while [ $# -gt 0 ]; do
     --no-codex)
       AGENTS="claude"
       AGENTS_SET=1
+      ;;
+    --recall-routes)
+      shift
+      if [ $# -eq 0 ] || { [ "$1" != "enable" ] && [ "$1" != "preserve" ]; }; then
+        echo "--recall-routes requires enable or preserve" >&2
+        exit 1
+      fi
+      RECALL_ROUTES="$1"
       ;;
     --skip-model-check)
       SKIP_MODEL_CHECK=1
@@ -377,6 +388,16 @@ else
   ask_toggle activity_llm_fallback "lokale LLM als laatste redmiddel voor datumherkenning (activity_llm_fallback)" 0
   echo "  settings: keuze opgeslagen in $SETTINGS_FILE"
 fi
+
+# General installation consent is not consent to optional recall. Existing
+# installations are asked too, even if migration already added false keys.
+if [ -z "$RECALL_ROUTES" ]; then
+  RECALL_ROUTES="preserve"
+  if [ "$ASSUME_YES" != "1" ] && [ -t 0 ]; then
+    RECALL_ROUTES="ask"
+  fi
+fi
+python3 "$VAULT/.claude/scripts/configure-recall.py" --choice "$RECALL_ROUTES"
 
 # Templates
 for f in templates/*.md; do

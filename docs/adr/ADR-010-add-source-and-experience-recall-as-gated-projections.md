@@ -9,21 +9,21 @@ documents_shipped: false
 verified_in: []
 supersedes: []
 superseded_by: null
-format: "madr"
 topics:
-  - source-recall
-  - experience-memory
-  - outcome-telemetry
-  - retrieval-evaluation
+  - "source-recall"
+  - "experience-memory"
+  - "outcome-telemetry"
+  - "retrieval-evaluation"
 components:
-  - retrieval
-  - session-lifecycle
-  - index-store
+  - "retrieval"
+  - "session-lifecycle"
+  - "index-store"
 symbols:
-  - source_hits
-  - record_outcome
-  - experience_hits
+  - "source_hits"
+  - "record_outcome"
+  - "experience_hits"
 context_scope: "selective"
+format: "madr"
 ---
 
 <!-- markdownlint-disable MD025 -->
@@ -32,10 +32,18 @@ context_scope: "selective"
 
 ## Status
 
-Proposed, 2026-08-25; production scope narrowed 2026-09-04. This record is
-deliberately not Accepted. TASK-220 produced mixed evidence and rejected the
-broad rollout. The narrowed candidate must pass TASK-236, after which the owner
-must explicitly accept, amend, or reject it in TASK-237.
+Proposed, 2026-08-25; production scope narrowed 2026-09-04; owner review amended
+2026-12-28 and kept Proposed. This record is deliberately not Accepted.
+TASK-220 produced mixed evidence and rejected the broad rollout. The narrowed
+candidate must pass TASK-236, after which the owner must explicitly
+accept, amend, or reject it in TASK-237.
+
+Owner review on 2026-12-28 chose **amend, keep Proposed**. v0.39.0 shipped the
+explicit-only routes, but the TASK-236 owner canary remains 0/20 naturally
+occurring explicit reviews and TASK-245 records an applicability/latency
+documented hold. Acceptance therefore stays open; changing the remaining gates
+needs a new owner decision.
+
 
 ## Status History
 
@@ -51,6 +59,11 @@ status_history:
     changed_by: Codex
     reason: Experiment evidence narrowed the candidate to explicit reviewed experience recall with source-on-demand evidence
     changed_via: adr-kit
+  - date: 2026-12-28
+    status: Proposed
+    changed_by: Robert van den Breemen
+    reason: "Owner review 2026-12-28: amend, keep Proposed. v0.39.0 shipped the explicit-only routes; TASK-236 owner canary remains 0/20 natural explicit reviews and TASK-245 records an applicability/latency documented hold, so acceptance stays open."
+    changed_via: adr-kit lifecycle
 ```
 
 ## Context and Problem Statement

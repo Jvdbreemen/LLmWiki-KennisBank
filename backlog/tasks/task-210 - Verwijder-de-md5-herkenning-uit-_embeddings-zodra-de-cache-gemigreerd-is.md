@@ -1,10 +1,13 @@
 ---
 id: TASK-210
 title: Verwijder de md5-herkenning uit _embeddings zodra de cache gemigreerd is
-status: In Progress
+status: Done
 assignee: []
-created_date: '2026-08-23 19:11'
-updated_date: '2026-09-08 05:12'
+created_date: '2026-08-23T19:11:00Z'
+updated_date: '2026-12-28T17:36:27Z'
+field_updated_at:
+  status: '2026-12-28T17:36:27.295Z'
+  content: '2026-12-28T17:36:27.295Z'
 labels:
   - hygiene
   - agent-geheugen
@@ -12,6 +15,11 @@ dependencies: []
 references:
   - docs/research/task-210-legacy-cache-preflight-2026-09-08.md
 ordinal: 174700
+workflow_history:
+  - at: '2026-12-28T17:36:27Z'
+    from: In Progress
+    status: Done
+    checked: {ac: [1, 2, 3, 4]}
 ---
 
 ## Description
@@ -32,10 +40,10 @@ Robert wil geen md5 in zijn codebases; deze aanroep is de laatste, en staat er a
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Geverifieerd met de teller dat geen enkele cache-entry nog een text_hash van 8 tekens heeft
-- [ ] #2 _legacy_bytes_hash, _legacy_file_hash en beide migratietakken uit get_cached verwijderd
-- [ ] #3 Geen enkele hashlib.md5-aanroep meer in scripts/
-- [ ] #4 Testsuite groen; de tests die legacy-entries construeren zijn mee verwijderd of omgezet
+- [x] #1 Geverifieerd met de teller dat geen enkele cache-entry nog een text_hash van 8 tekens heeft
+- [x] #2 _legacy_bytes_hash, _legacy_file_hash en beide migratietakken uit get_cached verwijderd
+- [x] #3 Geen enkele hashlib.md5-aanroep meer in scripts/
+- [x] #4 Testsuite groen; de tests die legacy-entries construeren zijn mee verwijderd of omgezet
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -63,4 +71,6 @@ No production or test changes were made. Existing bounded baseline: python -B -m
 Parent coordination is required for supported deployment plus a controlled, verified cache migration before this task can remove compatibility. Do not relabel changed-file or other-model entries as valid, delete historical entries, or assume normal builder visit sets cover the entire cache. Keep scripts/_embeddings.py and existing SHA-256/default behavior unchanged until the prerequisite is met.
 
 Sanitized evidence and safe alternatives: docs/research/task-210-legacy-cache-preflight-2026-09-08.md. Changed paths for this bounded task: this backlog file and that evidence document only. No branch change, commit, push, release, live index/cache/memory/review modification, or overlap with projection CLI or TASK-209 work.
+
+2026-12-28: live embeddings-cache.json checked: 4072 entries, all text_hash and hash length 16 (no eight-character or missing text_hash). Removed _legacy_bytes_hash, _legacy_file_hash, the migration counter helpers and both get_cached migration branches; builders no longer check emb.migrated(). Regression tests rewritten to the sha256-only contract: red on the md5 8-char adoption case before the script change, then tests/test_embed_cache_body_key.py + tests/test_cache_file_resolution.py + tests/test_task209_neighbour_benchmark.py = 30 passed in 1.05s. grep scripts/ shows zero hashlib.md5 calls.
 <!-- SECTION:NOTES:END -->
