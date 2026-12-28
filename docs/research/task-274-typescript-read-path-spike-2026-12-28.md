@@ -68,10 +68,12 @@ Findings:
   works on Windows with the Python package's `vec0.dll`; Bun does not require
   an explicit `enable_load_extension` call.
 - Auto entrypoint (no second argument) and the path without `.dll` also work.
-- Linux: **not tested here**. `wsl.exe` exists but the WSL environment has no
-  `bun` (`no-bun-in-wsl`); the Linux extension file would be the package's
-  `vec0.so`, and Linux `loadExtension` behaviour is recorded as unverified,
-  not assumed.
+- Linux: **verified on 2026-12-28** in WSL2 Ubuntu x86_64 with Bun 1.5.0 and
+  `sqlite-vec` 0.1.9 `sqlite-vec-linux-x64/vec0.so`. Command:
+  `KB_VEC0_PATH=/tmp/task274-vec/node_modules/sqlite-vec-linux-x64/vec0.so bun run vec-probe.ts`
+  gave `OK vec_version=v0.1.9` for auto-entrypoint, `sqlite3_vec_init` and the
+  no-suffix form; `schema_probe.ts` reported 5/5 PASS (same cases as Windows).
+
 
 ## (2) Fail-open / layout detection — AC1 support
 
@@ -205,6 +207,6 @@ Notes:
   wiki+memory top-k, fails open on unknown schema/version (see sections 2, 3).
 - AC2: parity measured on both full labelled sets; 0 differences (section 3).
 - AC3: p50/p95 measured for in-process TS vs Python hook spawn path (section 4).
-- AC4: Windows Bun sqlite-vec load recorded; Linux not testable here (section 1).
+- AC4: Bun sqlite-vec load recorded on Windows (vec0.dll) and Linux WSL2 (vec0.so, Bun 1.5.0); fail-open probe 5/5 on both (section 1).
 - AC5: ADR-014 records the recommendation and evidence.
 - AC6: production scripts untouched; spike lives in `scripts/dev/`.

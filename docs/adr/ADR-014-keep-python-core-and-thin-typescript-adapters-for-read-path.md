@@ -112,8 +112,9 @@ Bun `Database.loadExtension` loads the Python-installed `sqlite_vec/vec0.dll`
 with entry point `sqlite3_vec_init` on Windows; auto-entrypoint and no-suffix
 forms also worked. Unknown schema, an unsupported `meta.schema_version` and an
 unloadable extension all returned a soft `unusable` result (5/5 probe cases;
-CLI exits 0). Linux was not tested: Bun is not installed in the available WSL
-distribution.
+CLI exits 0). Linux was verified on 2026-12-28 in WSL2 Ubuntu with Bun 1.5.0 and
+sqlite-vec 0.1.9 `vec0.so`: all three load forms returned vec_version v0.1.9
+and the fail-open probe passed 5/5.
 
 ### Why not the strangler rewrite
 
