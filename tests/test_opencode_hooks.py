@@ -122,6 +122,83 @@ class OpenCodePluginTest(unittest.TestCase):
         self.assertEqual(data["mcp"]["kennisbank"]["type"], "local")
         self.assertEqual(data["plugin"], ["oh-my-openagent@latest"])
 
+    def test_hook_llm_config_precedence(self):
+        # Run the generated plugin and real Python resolver in its child process.
+        # The probe only reports configuration; no model or network call is made.
+        (self.scripts / "kb-retrieve.py").write_text(
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(REPO / 'scripts')!r})\n"
+            "import _llm\n"
+            "sys.stdin.read()\n"
+            "providers = _llm.providers()\n"
+            "result = {'providers': providers, 'model': _llm.model_for(providers[0]), "
+            "'endpoint': _llm._endpoint(providers[0])}\n"
+            "print(json.dumps({'hookSpecificOutput': "
+            "{'additionalContext': 'LLM-PROBE:' + json.dumps(result)}}))\n",
+            encoding="utf-8",
+        )
+        plugin = self._plugin_path()
+        config = self.vault / ".claude" / "kennisbank-llm.json"
+        config_data = {
+            "providers": ["ollama", "claude-cli"],
+            "models": {"ollama": "custom-local:4b"},
+            "endpoint": "http://ollama.example.invalid:12345",
+        }
+        base_env = os.environ.copy()
+        for key in ("KB_LLM_PROVIDERS", "KB_LLM_MODEL", "KB_LLM_ENDPOINT"):
+            base_env.pop(key, None)
+        base_env.update({
+            "KB_PLUGIN_PATH": str(plugin),
+            "KB_CWD": str(self.tmp),
+            "KB_END_LOG": str(self.log),
+        })
+        cases = (
+            ("vault", config_data, {}, {
+                "providers": ["ollama", "claude-cli"],
+                "model": "custom-local:4b",
+                "endpoint": "http://ollama.example.invalid:12345",
+            }),
+            ("explicit environment", config_data, {
+                "KB_LLM_PROVIDERS": "ollama",
+                "KB_LLM_MODEL": "override:4b",
+                "KB_LLM_ENDPOINT": "http://override.example.invalid:11434",
+            }, {
+                "providers": ["ollama"],
+                "model": "override:4b",
+                "endpoint": "http://override.example.invalid:11434",
+            }),
+            ("endpoint only", config_data, {
+                "KB_LLM_ENDPOINT": "http://override.example.invalid:11434",
+            }, {
+                "providers": ["ollama", "claude-cli"],
+                "model": "custom-local:4b",
+                "endpoint": "http://override.example.invalid:11434",
+            }),
+            ("empty vault", None, {}, {
+                "providers": ["ollama"],
+                "model": self.m.KB_LLM_MODEL_DEFAULT,
+                "endpoint": "http://localhost:11434",
+            }),
+        )
+        for name, cfg, overrides, expected in cases:
+            with self.subTest(name=name):
+                if cfg is None:
+                    config.unlink(missing_ok=True)
+                else:
+                    config.write_text(json.dumps(cfg), encoding="utf-8")
+                proc = subprocess.run(
+                    [BUN, "-e", HARNESS], capture_output=True, text=True,
+                    encoding="utf-8", env={**base_env, **overrides},
+                    timeout=60, cwd=str(self.tmp),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                output = json.loads(proc.stdout.strip().splitlines()[-1])
+                lines = "\n".join(output["sys1"]).splitlines()
+                probes = [line.removeprefix("LLM-PROBE:") for line in lines
+                          if line.startswith("LLM-PROBE:")]
+                self.assertEqual(len(probes), 1, lines)
+                self.assertEqual(json.loads(probes[0]), expected)
+
     def test_generated_plugin_hooks_cover_the_lifecycle(self):
         plugin = self._plugin_path()
         env = os.environ.copy()
