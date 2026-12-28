@@ -29,12 +29,19 @@ import _vaultpath  # noqa: E402
 class TestVaultRootResolver(unittest.TestCase):
     def setUp(self):
         self._saved = os.environ.get(_vaultpath.ENV_VAR)
+        self._saved_pointer = os.environ.get(_vaultpath.POINTER_ENV)
+        # Isolate from a real ~/.config/kennisbank/vault on the dev machine.
+        os.environ[_vaultpath.POINTER_ENV] = os.path.join(tempfile.gettempdir(), "kb-no-pointer-test")
 
     def tearDown(self):
         if self._saved is None:
             os.environ.pop(_vaultpath.ENV_VAR, None)
         else:
             os.environ[_vaultpath.ENV_VAR] = self._saved
+        if self._saved_pointer is None:
+            os.environ.pop(_vaultpath.POINTER_ENV, None)
+        else:
+            os.environ[_vaultpath.POINTER_ENV] = self._saved_pointer
 
     def test_env_var_is_honored(self):
         os.environ[_vaultpath.ENV_VAR] = "/tmp/my-kb"
@@ -55,6 +62,25 @@ class TestVaultRootResolver(unittest.TestCase):
     def test_tilde_is_expanded(self):
         os.environ[_vaultpath.ENV_VAR] = "~/some-vault"
         self.assertEqual(_vaultpath.vault_root(), Path.home() / "some-vault")
+
+    def test_pointer_file_is_used_when_env_is_unset(self):
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            pointer = Path(td) / "vault"
+            pointer.write_text(str(Path(td) / "Kluis") + "\n", encoding="utf-8")
+            os.environ.pop(_vaultpath.ENV_VAR, None)
+            os.environ[_vaultpath.POINTER_ENV] = str(pointer)
+            self.assertEqual(_vaultpath.vault_root(), Path(td) / "Kluis")
+            os.environ.pop(_vaultpath.ENV_VAR, None)
+
+    def test_env_var_beats_pointer_file(self):
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            pointer = Path(td) / "vault"
+            pointer.write_text(str(Path(td) / "from-pointer") + "\n", encoding="utf-8")
+            os.environ[_vaultpath.POINTER_ENV] = str(pointer)
+            os.environ[_vaultpath.ENV_VAR] = "/tmp/from-env"
+            self.assertEqual(_vaultpath.vault_root(), Path("/tmp/from-env"))
 
     def _pretend_located_at(self, script_path: Path):
         """Point the REAL module's __file__ into a constructed layout for the

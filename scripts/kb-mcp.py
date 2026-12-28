@@ -333,9 +333,23 @@ def _budget_recall_output(query: str, k: int, compact: bool, max_tokens: int) ->
             f"treffer ({len(hits)} beschikbaar); verhoog max_tokens.")
 
 
+def _pause_notice() -> str:
+    """Paused notice for MCP recall tools, or '' when not paused."""
+    try:
+        import _pause
+        if _pause.is_paused("mcp"):
+            return f"KennisBank is gepauzeerd: {_pause.describe() or 'tijdelijk uitgeschakeld'}"
+    except Exception:
+        pass
+    return ""
+
+
 def recall_tool(query: str, k: int = 5, *, compact: bool = False,
                 max_tokens=0) -> str:
     """Doorzoek de KennisBank en geef een onderscheid tussen leeg en onbruikbaar."""
+    paused = _pause_notice()
+    if paused:
+        return paused
     try:
         budget = int(max_tokens)
     except (TypeError, ValueError):
@@ -406,6 +420,9 @@ def shortest_path_tool(source: str, target: str, max_hops: int = 8) -> dict[str,
 def source_recall_tool(query: str = "", mode: str = "explicit", k: int = 5,
                        source_ref: dict | None = None) -> str:
     """Explicit provenance-first source recall; never part of normal injection."""
+    paused = _pause_notice()
+    if paused:
+        return paused
     mode = str(mode or "normal").lower()
     if mode in {"fallback", "automatic", "advisory", "ranking", "promotion",
                 "hook", "injection"}:
@@ -427,6 +444,9 @@ def source_recall_tool(query: str = "", mode: str = "explicit", k: int = 5,
 
 def experience_recall_tool(query: str, mode: str = "explicit", k: int = 5) -> str:
     """Gated explicit recall of reviewed experience lessons."""
+    paused = _pause_notice()
+    if paused:
+        return paused
     mode = str(mode or "normal").lower()
     if mode in {"failure", "advisory", "automatic", "fallback", "ranking",
                 "promotion", "hook", "injection"}:

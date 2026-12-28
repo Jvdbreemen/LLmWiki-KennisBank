@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Marketplace plugin and cross-client lifecycle hooks.**
+  - `.claude-plugin/marketplace.json` + `.claude-plugin/plugin.json`, `package.json` (with `omp.extensions`), `.mcp.json` with a vault-agnostic `bin/kb-mcp` launcher, plugin-root `plugin-skills/`, `bin/kb-hook` and Claude plugin `hooks/hooks.json` make KennisBank installable as a Claude-format marketplace plugin read by Claude Code and OMP. The vault pointer file `~/.config/kennisbank/vault` (written by setup.sh and the installer) lets launchers resolve the active vault without hardcoding a path.
+  - OMP lifecycle hooks through `omp/extension.js` (installed to `~/.omp/agent/hooks/pre/kennisbank.js` and declared under `omp.extensions`): session start + recovery, prompt retrieval, web presearch, compaction checkpoint and session end, all fail-open, bounded and routed to the existing vault scripts.
+  - OpenCode gets a full lifecycle plugin at `~/.config/opencode/plugins/kennisbank.js` (chat.message/system transform, tool.execute.before, experimental.session.compacting, session.deleted/idle, shell.env) and the installer updates an existing `opencode.jsonc` in place.
+  - Hermes gets a native plugin at `$HERMES_HOME/plugins/kennisbank` (`plugin.yaml`, `__init__.py`, `python.txt`) registering `on_session_start`, `on_session_end`, `pre_llm_call`, `pre_tool_call` and `post_compaction`; MCP registration uses non-interactive `hermes config set`, and a legacy `pre_llm_call` shell hook is migrated after a backup.
+  - Temporary pause switch: `scripts/kb-pause.py` (`on`/`off`/`status`, per-owner expiry, components retrieve/maintenance/embed/mcp/all) backed by `scripts/_pause.py`, gating retrieval hooks, embedding warm-ups, session-start maintenance and MCP recall. `KENNISBANK_PAUSED=1` pauses child processes. No OTGW-specific code is added upstream.
+  - `scripts/sync-plugin-version.py` keeps the three plugin manifests aligned with the latest CHANGELOG version; `scripts/build-plugin-skills.py` keeps plugin skills in sync with commands.
+
 ## [0.42.0] - 2026-12-22
 
 ### Added

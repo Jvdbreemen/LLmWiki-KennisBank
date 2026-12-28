@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Claude-format hook wrapper for marketplace plugin installs.
+
+Usage: kb-hook <script-name> [script args...]
+
+Resolves the active vault (KENNISBANK_VAULT -> machine pointer file ->
+~/KennisBank), then execs <vault>/.claude/scripts/<script-name> with the same
+interpreter and untouched stdin/stdout. Fail-open: when the vault or script is
+missing it exits 0 with no output, exactly like a hook that had nothing to say.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from _vaultpath import vault_root  # noqa: E402
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return 0
+    name = sys.argv[1]
+    vault = vault_root()
+    script = vault / ".claude" / "scripts" / name
+    if not script.is_file():
+        return 0
+    os.environ["KENNISBANK_VAULT"] = str(vault)
+    os.execv(sys.executable, [sys.executable, str(script), *sys.argv[2:]])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        # Hooks must never break a session.
+        sys.exit(0)

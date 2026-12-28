@@ -36,23 +36,43 @@ with open(log, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv) + "\\n")
 
 args = sys.argv[1:]
-if args[:3] == ["mcp", "add", "kennisbank"]:
-    print("Found 9 tool(s)")
-    print("Enable all 9 tools? [Y/n/select]")
+if args[:3] == ["config", "set", "mcp_servers.kennisbank"]:
     if {repr(behavior)} != "ok":
-        sys.stderr.write("hermes add failed\\n")
+        sys.stderr.write("hermes config set failed\\n")
         sys.exit(1)
     if home:
         os.makedirs(home, exist_ok=True)
         cfg = os.path.join(home, "config.yaml")
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write("mcp_servers:\\n  kennisbank:\\n    command: python\\n")
+        existing = ""
+        if os.path.isfile(cfg):
+            existing = open(cfg, encoding="utf-8").read()
+        if "kennisbank:" not in existing:
+            if existing and not existing.endswith("\\n"):
+                existing += "\\n"
+            existing += "mcp_servers:\\n  kennisbank:\\n    command: python\\n"
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(existing)
     sys.exit(0)
 elif args[:3] == ["mcp", "test", "kennisbank"]:
     if {repr(behavior)} == "test_fail":
         sys.stderr.write("test handshake failed\\n")
         sys.exit(1)
     print("OK")
+    sys.exit(0)
+elif args[:2] == ["plugins", "enable"] and "kennisbank" in args:
+    print("Enabled plugin kennisbank")
+    sys.exit(0)
+elif args[:3] == ["plugins", "list", "--json"]:
+    if {repr(behavior)} == "test_fail":
+        print("[]")
+        sys.exit(0)
+    print(json.dumps([{{"name": "kennisbank", "status": "enabled"}}]))
+    sys.exit(0)
+elif args[:2] == ["mcp", "list"]:
+    if {repr(behavior)} == "test_fail":
+        sys.stderr.write("mcp list failed\\n")
+        sys.exit(1)
+    print("kennisbank python kb-mcp.py")
     sys.exit(0)
 else:
     sys.stderr.write(f"unexpected hermes argv: {{args}}\\n")
@@ -106,12 +126,14 @@ class HermesInstallTest(unittest.TestCase):
         self.assertTrue(result.get("completed"), result)
         log = json.loads((self.bin_dir / "hermes.log").read_text(encoding="utf-8").strip().splitlines()[0])
         self.assertTrue(log[0].endswith("hermes"))
-        self.assertEqual(log[1:4], ["mcp", "add", "kennisbank"])
-        args_idx = log.index("--args")
-        # --args must be the last option; everything after it is positional args.
-        self.assertEqual(log[args_idx + 1], str(self.vault / ".claude" / "scripts" / "kb-mcp.py").replace("\\", "/"))
-        self.assertTrue(all(opt not in ("--env", "--connect-timeout") for opt in log[args_idx + 2:]))
-        self.assertEqual(result.get("tools"), 9)
+        self.assertEqual(log[1:4], ["config", "set", "mcp_servers.kennisbank"])
+        server = json.loads(log[4])
+        self.assertEqual(server["args"][-1], str(self.vault / ".claude" / "scripts" / "kb-mcp.py").replace("\\", "/"))
+        self.assertEqual(server["env"]["KENNISBANK_VAULT"], str(self.vault).replace("\\", "/"))
+        self.assertTrue(server["enabled"])
+        self.assertTrue(result.get("plugin_enabled"), result)
+        plugin_log = [json.loads(line) for line in (self.bin_dir / "hermes.log").read_text(encoding="utf-8").strip().splitlines()]
+        self.assertTrue(any(row[1:3] == ["plugins", "enable"] and "kennisbank" in row for row in plugin_log))
 
     def test_install_reports_missing_hermes_binary(self):
         # PATH is the temp bin_dir, which contains no hermes executable.
@@ -125,7 +147,10 @@ class HermesInstallTest(unittest.TestCase):
         self.m.install_hermes(REPO_ROOT, self.vault)
         self.m.install_hermes(REPO_ROOT, self.vault)
         log_lines = (self.bin_dir / "hermes.log").read_text(encoding="utf-8").strip().splitlines()
-        self.assertEqual(len(log_lines), 2, "two installs should invoke hermes twice")
+        config_sets = [line for line in log_lines if json.loads(line)[1:4] == ["config", "set", "mcp_servers.kennisbank"]]
+        enables = [line for line in log_lines if json.loads(line)[1:3] == ["plugins", "enable"]]
+        self.assertEqual(len(config_sets), 2, "two installs configure the MCP server twice")
+        self.assertEqual(len(enables), 2, "two installs enable the plugin twice")
         config_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
         self.assertEqual(config_path.read_text(encoding="utf-8").count("kennisbank:"), 1)
 
@@ -134,18 +159,31 @@ class HermesInstallTest(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("missing Hermes config", errors[0])
 
-    def test_validate_hermes_reports_test_failure(self):
-        _make_fake_hermes(self.bin_dir, behavior="test_fail")
+    def _seed_plugin(self):
+        plugin_dir = Path(os.environ["HERMES_HOME"]) / "plugins" / "kennisbank"
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "plugin.yaml").write_text("name: kennisbank\n", encoding="utf-8")
+        (plugin_dir / "__init__.py").write_text("# plugin\n", encoding="utf-8")
+
+    def test_validate_hermes_reports_missing_plugin(self):
         config_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text("mcp_servers:\n  kennisbank:\n    command: python\n", encoding="utf-8")
         errors = self.m.validate_hermes(self.vault, selected=True)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("hermes mcp test kennisbank failed", errors[0])
-        self.assertIn("test handshake failed", errors[0])
+        self.assertTrue(any("plugin missing" in e for e in errors), errors)
+
+    def test_validate_hermes_is_file_based_and_does_not_run_the_cli(self):
+        _make_fake_hermes(self.bin_dir, behavior="test_fail")
+        self._seed_plugin()
+        config_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text("mcp_servers:\n  kennisbank:\n    command: python\n", encoding="utf-8")
+        self.assertEqual(self.m.validate_hermes(self.vault, selected=True), [])
+        self.assertFalse((self.bin_dir / "hermes.log").exists(), "validation must not invoke hermes")
 
     def test_validate_hermes_passes_when_test_passes(self):
         _make_fake_hermes(self.bin_dir, behavior="ok")
+        self._seed_plugin()
         config_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text("mcp_servers:\n  kennisbank:\n    command: python\n", encoding="utf-8")
@@ -274,6 +312,37 @@ class HermesInstallTest(unittest.TestCase):
             any("missing Hermes skill" in e and "autoresearch" in e for e in errors),
             "a skill skipped because the user already has that name is not a validation failure",
         )
+
+
+    def test_install_copies_hermes_plugin_and_migrates_legacy_shell_hook(self):
+        _make_fake_hermes(self.bin_dir, behavior="ok")
+        hermes_home = Path(os.environ["HERMES_HOME"])
+        hermes_home.mkdir(parents=True)
+        cfg = hermes_home / "config.yaml"
+        cfg.write_text(
+            "model: test\n"
+            "hooks:\n"
+            "  pre_llm_call:\n"
+            "    - command: \"C:/legacy/kb-recall-hermes.py\"\n"
+            "      timeout: 25\n"
+            "platforms:\n"
+            "  discord:\n"
+            "    enabled: false\n",
+            encoding="utf-8",
+        )
+        result = self.m.install_hermes(REPO_ROOT, self.vault)
+        plugin_dir = hermes_home / "plugins" / "kennisbank"
+        self.assertTrue((plugin_dir / "plugin.yaml").is_file())
+        self.assertTrue((plugin_dir / "__init__.py").is_file())
+        self.assertTrue((plugin_dir / "python.txt").is_file())
+        self.assertEqual(result.get("plugin"), str(plugin_dir))
+        self.assertTrue(result.get("plugin_enabled"), result)
+        new_config = cfg.read_text(encoding="utf-8")
+        self.assertNotIn("kb-recall-hermes.py", new_config)
+        self.assertIn("platforms:", new_config)
+        backups = list(hermes_home.glob("config.yaml.bak-*"))
+        self.assertTrue(backups, "legacy hook migration must back up config.yaml")
+        self.assertIn("kb-recall-hermes.py", backups[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

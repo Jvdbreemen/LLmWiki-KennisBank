@@ -108,7 +108,9 @@ Installed by `--agents opencode`.
 - Skills: `~/.agents/skills/<name>/SKILL.md`
 - Global rules: `~/.config/opencode/AGENTS.md`
 - Local plugin: `~/.config/opencode/plugins/kennisbank.js`
-- MCP: `~/.config/opencode/opencode.json`, server name `kennisbank`
+- MCP: the existing `~/.config/opencode/opencode.json` or `opencode.jsonc`
+  (whichever exists; `opencode.json` is created only when neither does), server
+  name `kennisbank`
 
 OpenCode supports real custom command names, so `/sessielog`,
 `/sessiestart`, `/kennisbank-upgrade`, and the other KennisBank commands are
@@ -144,8 +146,13 @@ py -3 -m pip install mcp==1.28.1
 ```
 
 OpenCode local plugins are loaded automatically from
-`~/.config/opencode/plugins/`. The generated plugin is fail-open and only runs
-local KennisBank maintenance scripts.
+`~/.config/opencode/plugins/`. The generated plugin is a fail-open lifecycle
+adapter that maps OpenCode hooks onto the vault Python scripts: session
+start/recovery and `kb-retrieve.py` on `chat.message` (context delivered through
+the system transform), `kb-presearch.py` on web tool calls, `kb-checkpoint.py`
+on `experimental.session.compacting`, `kb-session-end.py` on
+`session.deleted`, and background maintenance on `session.idle`. It also exports
+`KENNISBANK_VAULT` to OpenCode shell tools and honours the pause switch.
 
 ## GitHub Copilot CLI
 
@@ -263,13 +270,17 @@ under its own home directory.
 - MCP: `$HERMES_HOME/config.yaml`, server name `kennisbank`
 - Config home: `$HERMES_HOME` (`~/.hermes` by default); `HERMES_HOME` overrides it
 
-KennisBank deploys only a managed block into `SOUL.md`, copies the repository
-skills into a `kennisbank/` namespace so no existing skill directory is touched,
-and registers the MCP server with `hermes mcp add`. It does **not** install
-lifecycle hooks: Hermes requires per-hook user consent and its `hooks:` block is
-a nested YAML map, so session-start warm-up and session-end capture are opt-in.
-Run `/sessiestart` and `/sessielog` explicitly, or add the hooks manually (see
-`POST-INSTALL.md`, Step 12).
+KennisBank deploys a managed block into `SOUL.md`, copies the repository
+skills into a `kennisbank/` namespace so no existing skill directory is
+touched, registers the MCP server with the non-interactive
+`hermes config set mcp_servers.kennisbank '<json>'`, and installs and enables a
+native Hermes plugin at `$HERMES_HOME/plugins/kennisbank` (`plugin.yaml`,
+`__init__.py`, `python.txt`). The plugin registers `on_session_start`,
+`on_session_end`, `pre_llm_call`, `pre_tool_call` and `post_compaction` and
+bridges them to the vault scripts (session start/recovery, prompt retrieval,
+web presearch, checkpoint, session end), fail-open and bounded. A legacy
+KennisBank `pre_llm_call` shell hook (`kb-recall-hermes.py`) in `config.yaml`
+is removed after a backup so retrieval is not injected twice.
 
 When a repository skill's `name` already exists somewhere else in the Hermes
 skills tree, setup does not deploy that skill and prints a WARN naming both
@@ -284,18 +295,12 @@ A bare `python3` that lacks the extension silently degrades `recall` to "no hits
 `setup.sh` selects a capable interpreter automatically; set `KENNISBANK_PYTHON` to
 pin one manually.
 
-The exact command shape `setup.sh` uses (pass `--args` last — Hermes' option
-parser folds every following flag into `args`):
+`setup.sh` registers the MCP server non-interactively (the interactive
+`hermes mcp add` prompts for tool selection and can hang unattended):
 
 ```bash
-printf 'y\n' | hermes mcp add kennisbank \
-  --command <capable-python> \
-  --env KENNISBANK_VAULT=/absolute/path/to/vault \
-  --env KB_LLM_PROVIDERS=ollama \
-  --env KB_LLM_MODEL=qwen3.5:4b \
-  --env KB_LLM_ENDPOINT=http://localhost:11434 \
-  --connect-timeout 60 \
-  --args /absolute/path/to/vault/.claude/scripts/kb-mcp.py
+hermes config set mcp_servers.kennisbank '{"command":"<capable-python>","args":["/absolute/path/to/vault/.claude/scripts/kb-mcp.py"],"env":{"KENNISBANK_VAULT":"/absolute/path/to/vault","KB_LLM_PROVIDERS":"ollama","KB_LLM_MODEL":"qwen3.5:4b","KB_LLM_ENDPOINT":"http://localhost:11434"},"connect_timeout":60.0,"enabled":true}'
+hermes plugins enable --no-allow-tool-override kennisbank
 ```
 
 Repair is idempotent: re-run `bash setup.sh --agents hermes`. It backs up
@@ -320,10 +325,15 @@ keeps one user-level context file, and the native `AGENTS.md` outranks every
 other one, so writing it would silently hide the user's `~/.claude/CLAUDE.md` or
 `~/.codex/AGENTS.md`. A rule loads beside whichever context file wins.
 
-KennisBank installs no OMP lifecycle hooks: OMP runs only TypeScript/JavaScript
-extensions, not command hooks. Run `/skill:sessiestart` and `/skill:sessielog`
-explicitly; retrieval is an MCP pull. `setup.sh` does not
-target named OMP profiles (`~/.omp/profiles/<name>/agent`).
+KennisBank ships a thin OMP extension (`omp/extension.js`) as
+`~/.omp/agent/hooks/pre/kennisbank.js`, and the same file is declared under
+`omp.extensions` in the marketplace plugin's `package.json`. It maps
+`session_start` (start + recovery), `before_agent_start` (prompt retrieval),
+`tool_call` (web presearch), `session.compacting` (checkpoint),
+`session_before_shutdown`/`session_shutdown` (session end) onto the vault
+Python hooks. Every handler is fail-open and bounded, and injects a
+marker-guarded instruction block when no always-apply rule is loaded.
+`setup.sh` does not target named OMP profiles (`~/.omp/profiles/<name>/agent`).
 
 Repair is idempotent: re-run `bash setup.sh --agents omp`. A changed rule or MCP
 file is backed up once to `<file>.kbak` before it is rewritten.

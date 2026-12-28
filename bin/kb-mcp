@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Vault-agnostic KennisBank MCP launcher for marketplace plugin installs.
+
+Resolves the active vault (KENNISBANK_VAULT -> machine pointer file ->
+~/KennisBank), then execs <vault>/.claude/scripts/kb-mcp.py with the same
+interpreter. If the vault is not provisioned the launcher fails loudly on
+stderr instead of starting a dead MCP server.
+
+The vault scripts themselves are deployed by setup.sh; this launcher only
+bridges a plugin install (which lives outside any vault) to them.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from _vaultpath import vault_root  # noqa: E402
+
+
+def main() -> int:
+    vault = vault_root()
+    script = vault / ".claude" / "scripts" / "kb-mcp.py"
+    if not script.is_file():
+        sys.stderr.write(
+            f"KennisBank is not provisioned for vault {vault}: missing {script}. "
+            "Run setup.sh --yes --agents omp (or claude) first.\n"
+        )
+        return 2
+    os.environ["KENNISBANK_VAULT"] = str(vault)
+    os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,6 +1,6 @@
 ---
 id: TASK-189
-title: Two _llmjson stragglers: scenes cluster_llm and the judge-model-sweep parsers
+title: "Two _llmjson stragglers: scenes cluster_llm and the judge-model-sweep parsers"
 status: Done
 assignee: []
 created_date: '2026-08-15 23:30'

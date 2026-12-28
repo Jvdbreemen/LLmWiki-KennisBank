@@ -201,6 +201,18 @@ copy_force() {
 }
 
 VAULT="${KENNISBANK_VAULT:-$HOME/KennisBank}"
+
+# Machine vault pointer: marketplace plugin launchers do not live inside the
+# vault, so they read this file when KENNISBANK_VAULT is not set (scripts/_vaultpath.py).
+mkdir -p "$HOME/.config/kennisbank"
+printf '%s\n' "$VAULT" > "$HOME/.config/kennisbank/vault"
+
+# True when the Claude Code marketplace plugin is installed; setup.sh then
+# leaves user-level commands/skills/hooks to the plugin instead of duplicating.
+claude_plugin_installed() {
+  local reg="$HOME/.claude/plugins/installed_plugins.json"
+  [ -f "$reg" ] && grep -q '"kennisbank@' "$reg" 2>/dev/null
+}
 RESEARCH="$HOME/Claude/research"
 CLAUDE_COMMANDS="$HOME/.claude/commands"
 CLAUDE_SKILLS="$HOME/.claude/skills"
@@ -220,8 +232,15 @@ mkdir -p "$RESEARCH"
 # Scripts (Python helpers, shell tools like doctor.sh, en data-bestanden zoals
 # activity-locales.json -- zonder die JSON draait de datumparser met een lege
 # vocabulaire en collapst elke temporele vraag naar hetzelfde bereik).
+mkdir -p "$VAULT/.claude/scripts-local"
 for f in scripts/*.py scripts/*.sh scripts/*.json; do
-  copy_force "$f" "$VAULT/.claude/scripts/$(basename "$f")"
+  dst="$VAULT/.claude/scripts/$(basename "$f")"
+  if [ -f "$dst" ] && ! cmp -s "$f" "$dst"; then
+    # Never silently clobber a vault-local patch: keep it and report it.
+    cp "$dst" "$VAULT/.claude/scripts-local/$(basename "$f")"
+    echo "  lokale wijziging bewaard: $VAULT/.claude/scripts-local/$(basename "$f")"
+  fi
+  copy_force "$f" "$dst"
 done
 chmod +x "$VAULT/.claude/scripts/"*.py "$VAULT/.claude/scripts/"*.sh
 
@@ -396,6 +415,8 @@ install_root_commands() {
 # Commands and skill (with confirmation, of via flags)
 if ! has_agent claude; then
   echo "Claude Code commands overgeslagen (--agents bevat geen claude)."
+elif claude_plugin_installed; then
+  echo "Claude Code marketplace plugin gevonden; user-level commands overgeslagen (komen uit de plugin)."
 elif [ "$NO_COMMANDS" = "1" ]; then
   echo "Commands overgeslagen (--no-commands)."
 elif [ "$ASSUME_YES" = "1" ]; then
@@ -423,6 +444,8 @@ fi
 
 if ! has_agent claude; then
   echo "Claude Code skills overgeslagen (--agents bevat geen claude)."
+elif claude_plugin_installed; then
+  echo "Claude Code marketplace plugin gevonden; user-level skills overgeslagen (komen uit de plugin)."
 elif [ "$NO_SKILL" = "1" ]; then
   echo "Skills overgeslagen (--no-skill)."
 elif [ "$ASSUME_YES" = "1" ]; then
@@ -462,6 +485,8 @@ register_hooks() {
 if ! has_agent claude; then
   echo "Claude Code hooks overgeslagen (--agents bevat geen claude)."
   NO_HOOKS=1
+elif claude_plugin_installed; then
+  echo "Claude Code marketplace plugin gevonden; user-level hooks overgeslagen (komen uit de plugin)."
 elif [ "$NO_HOOKS" = "1" ]; then
   echo "Hooks overgeslagen (--no-hooks)."
 elif [ "$ASSUME_YES" = "1" ]; then

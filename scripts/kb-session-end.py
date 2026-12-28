@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument(
         "--client",
-        choices=("claude", "codex", "copilot"),
+        choices=("claude", "codex", "copilot", "hermes", "opencode", "omp"),
         default="codex",
     )
     parser.add_argument(

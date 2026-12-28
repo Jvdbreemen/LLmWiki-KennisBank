@@ -419,6 +419,16 @@ def main() -> None:
     if len(prompt) < 15 or prompt.startswith("/") or low in _TRIVIAL:
         return
 
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import _pause
+        if _pause.is_paused("retrieve"):
+            notice = _pause.describe() or "via KENNISBANK_PAUSED"
+            _emit_notice(f"KennisBank: ophalen gepauzeerd ({notice})")
+            return
+    except Exception:
+        pass
+
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         import _embeddings as emb

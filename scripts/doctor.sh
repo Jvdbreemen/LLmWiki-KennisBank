@@ -340,7 +340,7 @@ PYEOF
   if [ -n "$MCP_CONFIG_COMMAND" ]; then
     IFS=$'\t' read -r -a MCP_PY <<< "$MCP_CONFIG_COMMAND" || true
   fi
-  if ! command -v "${MCP_PY[0]}" >/dev/null 2>&1; then
+  if [ ! -x "${MCP_PY[0]}" ] && ! command -v "${MCP_PY[0]}" >/dev/null 2>&1; then
     report_fail "kennisbank MCP runtime" "interpreter not found: ${MCP_PY[*]}"
   else
     MCP_PROBE_OUT="$("${MCP_PY[@]}" "$SCRIPTS_DIR/_mcp_probe.py" --json 2>&1)"
@@ -440,10 +440,36 @@ except Exception:
     print("ERR")
 ' 2>/dev/null | tr -d '\r')"
   case "$OMP_VALIDATE" in
-    OK) report_pass "omp config" "mcp kennisbank and instructions rule on the active vault" ;;
+    OK) report_pass "omp config" "mcp kennisbank, instructions rule and hook extension on the active vault" ;;
     ERR|"") report_warn "omp config" "kon _omp.py validate niet lezen (setup opnieuw draaien?)" ;;
     *) report_fail "omp config" "${OMP_VALIDATE#FAIL }; fix: setup.sh --agents omp" ;;
   esac
+fi
+
+# 11b-plugin. Marketplace plugin installs (Claude Code / OMP), vault pointer and pause switch.
+for pair in "claude:$HOME/.claude/plugins/installed_plugins.json" "omp:$HOME/.omp/plugins/installed_plugins.json"; do
+  pname="${pair%%:*}"
+  preg="${pair#*:}"
+  if [ -f "$preg" ] && grep -q '"kennisbank@' "$preg" 2>/dev/null; then
+    report_pass "$pname plugin" "kennisbank marketplace plugin installed"
+  else
+    report_info "$pname plugin" "not installed (optional; user-level config or setup.sh is active)"
+  fi
+done
+VAULT_POINTER_FILE="${KENNISBANK_VAULT_POINTER:-$HOME/.config/kennisbank/vault}"
+if [ -f "$VAULT_POINTER_FILE" ]; then
+  report_info "vault pointer" "$(head -n 1 "$VAULT_POINTER_FILE" 2>/dev/null)"
+else
+  report_info "vault pointer" "missing: $VAULT_POINTER_FILE (setup.sh writes it; plugin launchers need it)"
+fi
+if [ -f "$SCRIPTS_DIR/_pause.py" ] && command -v python3 >/dev/null 2>&1; then
+  PAUSE_LINE="$(KENNISBANK_VAULT="$VAULT" python3 "$SCRIPTS_DIR/_pause.py" 2>/dev/null)"
+  PAUSE_RC=$?
+  if [ "$PAUSE_RC" = "0" ]; then
+    report_warn "pause" "${PAUSE_LINE:-KennisBank is paused}"
+  else
+    report_info "pause" "not paused"
+  fi
 fi
 
 # 11b-hermes. Hermes integration (optional).
@@ -515,7 +541,7 @@ PYEOF
 )"
   if [ -n "$HERMES_INTERPRETER" ]; then
     IFS=$'\t' read -r -a HERMES_PY <<< "$HERMES_INTERPRETER" || true
-    if command -v "${HERMES_PY[0]}" >/dev/null 2>&1; then
+    if [ -x "${HERMES_PY[0]}" ] || command -v "${HERMES_PY[0]}" >/dev/null 2>&1; then
       HERMES_PROBE_OUT="$("${HERMES_PY[@]}" "$SCRIPTS_DIR/_mcp_probe.py" --json 2>&1)"
       HERMES_PROBE_RC=$?
       if [ "$HERMES_PROBE_RC" = "0" ]; then
