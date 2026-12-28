@@ -67,6 +67,22 @@ Restart Claude Code after install so hooks and commands reload. Setup does not
 register the MCP server for Claude Code; use the namespaced source/experience
 commands there.
 
+Marketplace plugin alternative: install the same repository as a Claude Code
+marketplace plugin instead of user-level registration:
+
+```
+/plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+/plugin install kennisbank@rvdbreemen-kennisbank
+```
+
+Then run `setup.sh --yes --agents claude` once to provision the vault; it writes
+`~/.config/kennisbank/vault` and skips duplicate user-level command, skill and
+hook registration when the plugin is installed. The plugin exposes commands,
+skills, hooks via `hooks/hooks.json` and MCP through `bin/kb-mcp`. Launchers
+resolve the vault as `KENNISBANK_VAULT` → `~/.config/kennisbank/vault` →
+`~/KennisBank`; `bin/kb-mcp` exits non-zero with an actionable message when no
+vault is provisioned.
+
 Windows PowerShell example:
 
 ```powershell
@@ -143,6 +159,19 @@ KENNISBANK_VAULT="/absolute/path/to/vault" bash setup.sh --yes --agents omp
   the vault scripts, fail-open and bounded.
 - Start a new OMP session after install so it loads the MCP server, the rule
   and the extension.
+
+Marketplace plugin alternative: install the same repository as an OMP plugin:
+
+```bash
+omp plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+omp plugin install --scope user kennisbank@rvdbreemen-kennisbank
+```
+
+The plugin ships `omp/extension.js` and `.mcp.json` (MCP through `bin/kb-mcp`).
+Run `setup.sh --yes --agents omp` once to provision the vault and write
+`~/.config/kennisbank/vault`. Launchers resolve the vault as `KENNISBANK_VAULT`
+→ `~/.config/kennisbank/vault` → `~/KennisBank`; `bin/kb-mcp` exits non-zero
+with an actionable message when no vault is provisioned.
 
 ## Claude Cowork
 

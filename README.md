@@ -73,7 +73,33 @@ Vendor memory systems (Mem0, Zep, Letta, Cognee) are powerful but cloud-shaped: 
 
 The design bias throughout: **deterministic where possible, LLM only where it adds judgment, fail-open everywhere**. A dead model never blocks a session, never loses a transcript, and never deletes verified knowledge.
 
-## Feature highlights (v0.42.0)
+## Feature highlights (v0.43.0)
+
+### New in v0.43.0
+
+KennisBank installs as a marketplace plugin for Claude Code and OMP, and every
+supported client gets the same lifecycle hooks.
+
+**Marketplace plugin.** `.claude-plugin/marketplace.json` and
+`.claude-plugin/plugin.json` let Claude Code (`/plugin marketplace add
+rvdbreemen/LLmWiki-KennisBank`, `/plugin install
+kennisbank@rvdbreemen-kennisbank`) and OMP (`omp plugin marketplace add
+rvdbreemen/LLmWiki-KennisBank`, `omp plugin install --scope user
+kennisbank@rvdbreemen-kennisbank`) install the agent surface directly from the
+repository: skills, commands, MCP through `bin/kb-mcp`, Claude hooks and the OMP
+extension. The plugin never provisions the vault; `setup.sh` stays the only
+vault provisioner and writes the pointer file `~/.config/kennisbank/vault`,
+which launchers read after `KENNISBANK_VAULT` and before `~/KennisBank`.
+
+**Hooks on every client.** OMP gets a thin `omp/extension.js` (also installed to
+`~/.omp/agent/hooks/pre/kennisbank.js`), OpenCode a generated lifecycle plugin
+at `~/.config/opencode/plugins/kennisbank.js`, and Hermes a native plugin under
+`$HERMES_HOME/plugins/kennisbank`; all route to the same vault scripts,
+fail-open and bounded.
+
+**Pause switch.** `scripts/kb-pause.py` pauses retrieval, maintenance,
+embeddings or MCP recall per component with an optional expiry;
+`KENNISBANK_PAUSED=1` pauses child processes.
 
 ### New in v0.42.0
 
@@ -913,6 +939,42 @@ or, if you enter it during setup, in the user-local secrets file
 `~/.config/kennisbank/secrets.json`. It is never written to the repo or vault.
 
 After install, read [POST-INSTALL.md](POST-INSTALL.md) for the first-session walkthrough.
+
+### Marketplace plugin (Claude Code and OMP)
+
+KennisBank also ships as a Claude-format marketplace plugin (`.claude-plugin/marketplace.json`,
+`.claude-plugin/plugin.json`) that Claude Code and OMP install directly from this
+repository. The plugin is the agent surface: skills under `plugin-skills/`, the
+commands in `commands/`, MCP through `bin/kb-mcp` (`.mcp.json`), Claude hooks in
+`hooks/hooks.json` and the OMP extension in `omp/extension.js`. It never creates
+the vault: `setup.sh` stays the only vault provisioner and writes the machine
+pointer `~/.config/kennisbank/vault`.
+
+Claude Code:
+
+```
+/plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+/plugin install kennisbank@rvdbreemen-kennisbank
+```
+
+OMP:
+
+```bash
+omp plugin marketplace add rvdbreemen/LLmWiki-KennisBank
+omp plugin install --scope user kennisbank@rvdbreemen-kennisbank
+```
+
+Then provision (or upgrade) the vault once; launchers resolve the vault from
+`KENNISBANK_VAULT`, then `~/.config/kennisbank/vault`, then `~/KennisBank`:
+
+```bash
+KENNISBANK_VAULT="/absolute/path/to/vault" bash setup.sh --yes --agents claude,omp
+```
+
+When the Claude Code plugin is already installed, `setup.sh` skips duplicate
+user-level command, skill and hook registration. The plugin installs as a git
+marketplace package; no npm package is required. Start a new OMP session after
+installing so the extension and MCP server load.
 
 ### The hookset
 

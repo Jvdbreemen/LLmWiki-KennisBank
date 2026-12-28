@@ -1,7 +1,7 @@
 {
   "name": "kennisbank",
   "description": "Local-first personal knowledge vault with MCP recall, session workflows and lifecycle hooks for Claude Code and OMP (oh-my-pi).",
-  "version": "0.42.0",
+  "version": "0.43.0",
   "author": {
     "name": "Robert van den Breemen",
     "url": "https://github.com/rvdbreemen"

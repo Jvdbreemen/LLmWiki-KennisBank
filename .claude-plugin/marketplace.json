@@ -9,7 +9,7 @@
     {
       "name": "kennisbank",
       "source": "./",
-      "version": "0.42.0",
+      "version": "0.43.0",
       "description": "Local-first KennisBank vault: MCP recall (recall, source_recall, experience_recall, temporal activity), session workflows and fail-open lifecycle hooks. setup.sh provisions the vault; this plugin is the Claude Code and OMP agent surface.",
       "homepage": "https://github.com/rvdbreemen/LLmWiki-KennisBank",
       "license": "MIT"
