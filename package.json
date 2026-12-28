@@ -1,0 +1,38 @@
+{
+  "name": "@rvdbreemen/kennisbank",
+  "version": "0.42.0",
+  "description": "Local-first personal knowledge vault, MCP recall and agent lifecycle hooks for Claude Code and OMP (oh-my-pi).",
+  "type": "module",
+  "license": "MIT",
+  "repository": "https://github.com/rvdbreemen/LLmWiki-KennisBank.git",
+  "homepage": "https://github.com/rvdbreemen/LLmWiki-KennisBank",
+  "keywords": [
+    "knowledge-base",
+    "personal-memory",
+    "mcp",
+    "claude-code",
+    "omp",
+    "oh-my-pi",
+    "plugin",
+    "agent-skills"
+  ],
+  "omp": {
+    "extensions": [
+      "./omp/extension.js"
+    ]
+  },
+  "files": [
+    ".claude-plugin",
+    ".mcp.json",
+    "bin/kb-mcp",
+    "bin/kb-hook",
+    "commands",
+    "hooks",
+    "omp",
+    "scripts",
+    "skills",
+    "plugin-skills",
+    "README.md",
+    "LICENSE"
+  ]
+}

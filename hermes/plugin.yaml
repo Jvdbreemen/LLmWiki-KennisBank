@@ -1,0 +1,19 @@
+name: kennisbank
+label: KennisBank
+kind: standalone
+version: 0.42.0
+author: Robert van den Breemen
+homepage: https://github.com/rvdbreemen/LLmWiki-KennisBank
+description: >
+  Bridges Hermes plugin hooks to the KennisBank lifecycle scripts: session-start
+  context and crash recovery (on_session_start), prompt retrieval (pre_llm_call),
+  web presearch context on tool calls (pre_tool_call) and session capture
+  (on_session_end). Deterministic, fail-open; MCP tools stay the pull surface.
+requires_hermes: ">=1.0.8"
+provides_tools: []
+provides_hooks:
+  - on_session_start
+  - on_session_end
+  - pre_llm_call
+  - pre_tool_call
+  - post_compaction

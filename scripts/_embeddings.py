@@ -301,6 +301,15 @@ def _prefix(kind: str) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _paused() -> bool:
+    """True while another script paused embedding work (scripts/_pause.py)."""
+    try:
+        import _pause
+        return _pause.is_paused("embed")
+    except Exception:
+        return False
+
+
 def embed(text: str, timeout: float = 30.0, kind: str = ""):
     """Return an embedding vector for text, or None on any failure (fail-soft).
 
@@ -309,6 +318,8 @@ def embed(text: str, timeout: float = 30.0, kind: str = ""):
     historical behaviour."""
     text = (text or "").strip()
     if not text:
+        return None
+    if _paused():
         return None
     pre = _prefix(kind) if kind else ""
     if pre:
@@ -405,6 +416,8 @@ def warm_in_progress(max_age: float = 60.0) -> bool:
     for no reason (TASK-140).
     """
     try:
+        if _paused():
+            return
         import time as _time
         marker = _warm_marker()
         age = _time.time() - marker.stat().st_mtime

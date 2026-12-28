@@ -138,9 +138,11 @@ one managed instruction block into `SOUL.md`, the only Hermes file that reaches
 every prompt. Hermes owns its own configuration: the registration is key-scoped,
 so comments and unrelated servers survive, and a repository skill whose name you
 already use is skipped with a warning instead of being left behind as a shadowed
-duplicate. Lifecycle hooks are deliberately not installed, because Hermes
-requires per-hook consent; `/sessiestart` and `/sessielog` are explicit, and the
-hooks snippet is documented for when you want them.
+duplicate. A native Hermes plugin is installed and enabled at
+`$HERMES_HOME/plugins/kennisbank`; it bridges session start, prompt retrieval,
+web presearch, compaction checkpoint and session end to the vault scripts,
+fail-open and bounded. A legacy `pre_llm_call` shell hook is migrated after a
+backup so retrieval is not injected twice.
 
 **An unusable index can no longer answer as an empty one.** On a machine whose
 `python3` has no `load_extension`, the `sqlite-vec` extension never loaded, the
@@ -876,17 +878,17 @@ In one idempotent run, the setup script:
 - installs Claude Code commands/skills/hooks when `claude` is selected
 - installs Codex command skills, `/prompts:*` compatibility aliases, MCP config,
   and global `AGENTS.md`; upgrades remove old KennisBank Codex hooks
-- installs OpenCode commands, shared skills, MCP config, global `AGENTS.md`, and a local plugin hook when `opencode` is selected
+- installs OpenCode commands, shared skills, MCP config (updating an existing `opencode.jsonc` in place), global `AGENTS.md`, and the lifecycle plugin `~/.config/opencode/plugins/kennisbank.js` when `opencode` is selected
 - installs Copilot command skills, MCP config, personal instructions, and a
   custom agent profile; upgrades remove old KennisBank Copilot hooks
-- installs Hermes MCP registration, namespaced skills under
-  `~/.hermes/skills/kennisbank/`, and a managed instruction block in
-  `~/.hermes/SOUL.md`; lifecycle hooks are opt-in and documented, not installed
-  automatically
-- installs the OMP MCP registration in `~/.omp/agent/mcp.json` and an
-  always-apply instructions rule in `~/.omp/agent/rules/kennisbank.md` when
-  `omp` is selected; OMP reads the shared skills, and no lifecycle hooks are
-  installed
+- installs Hermes MCP registration (non-interactive `hermes config set`),
+  namespaced skills under `~/.hermes/skills/kennisbank/`, a managed instruction
+  block in `~/.hermes/SOUL.md`, and the enabled native hook plugin
+  `~/.hermes/plugins/kennisbank/`
+- installs the OMP MCP registration in `~/.omp/agent/mcp.json`, an
+  always-apply instructions rule in `~/.omp/agent/rules/kennisbank.md`, and the
+  lifecycle extension in `~/.omp/agent/hooks/pre/kennisbank.js` when `omp` is
+  selected; OMP reads the shared skills
 - asks for the LLM backend in interactive mode: default `ollama`, optional `openrouter` with model slug and API key env-var
 - validates the install before returning: `doctor.sh`, agent config checks, MCP runtime handshake for Codex/OpenCode, local Ollama smoke tests, and OpenRouter smoke tests when OpenRouter is selected
 
@@ -914,13 +916,13 @@ After install, read [POST-INSTALL.md](POST-INSTALL.md) for the first-session wal
 
 ### The hookset
 
-Claude Code, Codex, and Copilot each receive one SessionStart coordinator and
-one exit coordinator plus their prompt/tool hooks. The table names coordinator
-children as jobs, not separately registered handlers. OpenCode receives MCP
-plus a global plugin under `~/.config/opencode/plugins/`. Hermes receives MCP,
-namespaced skills, and a managed `SOUL.md` instruction block; lifecycle hooks
-are opt-in because Hermes requires per-hook user consent. OMP receives MCP and
-an always-apply instructions rule, without hooks.
+Every supported client receives the same lifecycle hooks through its native
+mechanism: Claude Code, Codex and Copilot via command hooks in their config;
+OpenCode via the generated plugin at `~/.config/opencode/plugins/kennisbank.js`;
+OMP via the extension at `~/.omp/agent/hooks/pre/kennisbank.js` (or the
+marketplace plugin's `omp.extensions`); and Hermes via the native plugin at
+`$HERMES_HOME/plugins/kennisbank`. Each adapter calls the same vault Python
+scripts and is fail-open and bounded.
 
 | Hook | Script | What it does |
 |------|--------|--------------|
@@ -1133,8 +1135,11 @@ KB_LLM_ENDPOINT = "http://localhost:11434"
   `/kennisbank-experience-recall` and `/kennisbank-source-recall`
 - `~/.agents/skills/{autoresearch,kennisbank-upgrade,kennisbank-contribute,opruimen}/`
 - `~/.config/opencode/AGENTS.md` with the active vault path
-- `~/.config/opencode/opencode.json` MCP server `kennisbank`
-- `~/.config/opencode/plugins/kennisbank.js`, a fail-open local plugin for session maintenance events
+- MCP server `kennisbank` in the existing `~/.config/opencode/opencode.json` or
+  `opencode.jsonc`
+- `~/.config/opencode/plugins/kennisbank.js`, a fail-open lifecycle plugin
+  (session start/recovery, prompt retrieval, presearch, checkpoint, session end,
+  background maintenance)
 
 OpenCode reads global commands directly from `~/.config/opencode/commands/`, so the command names match the Claude Code names. Retrieval should use the MCP `recall` tool and the installed skills; the plugin handles background maintenance where OpenCode exposes matching events.
 

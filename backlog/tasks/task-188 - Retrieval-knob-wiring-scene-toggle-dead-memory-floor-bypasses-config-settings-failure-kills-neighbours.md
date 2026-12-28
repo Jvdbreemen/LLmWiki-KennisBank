@@ -1,6 +1,6 @@
 ---
 id: TASK-188
-title: Retrieval knob wiring: scene toggle dead, memory floor bypasses config, settings failure kills neighbours
+title: "Retrieval knob wiring: scene toggle dead, memory floor bypasses config, settings failure kills neighbours"
 status: Done
 assignee: []
 created_date: '2026-08-15 23:30'

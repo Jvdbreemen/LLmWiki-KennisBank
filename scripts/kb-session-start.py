@@ -515,6 +515,13 @@ def coordinate(
     now: float | None = None,
 ) -> str:
     """Run one deterministic SessionStart cycle and return an aggregate report."""
+    try:
+        import _pause
+        if _pause.is_paused("maintenance"):
+            notice = _pause.describe()
+            return f"KennisBank: sessie-onderhoud gepauzeerd ({notice})" if notice else "KennisBank: sessie-onderhoud gepauzeerd"
+    except Exception:
+        pass
     scripts = vault / ".claude" / "scripts"
     runtime = vault / ".claude"
     state_path = runtime / STATE_NAME
@@ -587,7 +594,7 @@ def coordinate(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--client", choices=("claude", "codex", "copilot"), default="codex")
+    parser.add_argument("--client", choices=("claude", "codex", "copilot", "hermes", "opencode", "omp"), default="codex")
     try:
         args, _unknown = parser.parse_known_args(argv)
         try:
@@ -595,7 +602,13 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             payload = b""
         vault = _vault()
-        _prewarm_embed_model(vault)
+        try:
+            import _pause
+            _embed_paused = _pause.is_paused("embed")
+        except Exception:
+            _embed_paused = False
+        if not _embed_paused:
+            _prewarm_embed_model(vault)
         report = coordinate(args.client, vault, payload)
         # De statusregel gaat VOOROP en verschijnt altijd, ook als er verder
         # niets te melden viel. Zonder die regel is een stille sessiestart niet

@@ -193,8 +193,12 @@ OpenCode:
 - Commands go to `~/.config/opencode/commands/` and are invoked directly as
   `/sessielog`, `/sessiestart`, `/kennisbank-upgrade`, etc.
 - Skills go to `~/.agents/skills/`.
-- MCP server `kennisbank` goes in `~/.config/opencode/opencode.json`.
-- The local plugin goes to `~/.config/opencode/plugins/kennisbank.js`.
+- MCP server `kennisbank` goes in the existing `~/.config/opencode/opencode.json`
+  or `opencode.jsonc` (the one already present is updated; a second config is
+  not created).
+- The local plugin goes to `~/.config/opencode/plugins/kennisbank.js` and is a
+  full lifecycle adapter: session start/recovery, prompt retrieval, web
+  presearch, compaction checkpoint, session end and background maintenance.
 - Global rules go in `~/.config/opencode/AGENTS.md`.
 - Temporal commands go to `~/.config/opencode/commands/`.
 
@@ -215,14 +219,18 @@ Copilot (standalone GitHub Copilot CLI, opt-in):
 
 Hermes (opt-in):
 
-- MCP server `kennisbank` is registered in `$HERMES_HOME/config.yaml` (or
-  `~/.hermes/config.yaml`) via `hermes mcp add`, with `--args` last.
+- MCP server `kennisbank` is written to `$HERMES_HOME/config.yaml` (or
+  `~/.hermes/config.yaml`) with the non-interactive `hermes config set
+  mcp_servers.kennisbank '<json>'` (the interactive `hermes mcp add` is avoided).
 - Skills go to `$HERMES_HOME/skills/kennisbank/<skill>/SKILL.md`, namespaced so
   no existing skill directory is overwritten.
 - Global instructions go in `$HERMES_HOME/SOUL.md` as a managed marker block.
-- KennisBank installs no Hermes lifecycle hooks. Hermes requires per-hook user
-  consent and a nested YAML `hooks:` block, so session-start warm-up and
-  session-end capture are opt-in (see `POST-INSTALL.md`, Step 12).
+- A native Hermes plugin is installed to `$HERMES_HOME/plugins/kennisbank`
+  (`plugin.yaml` + `__init__.py` + `python.txt`) and enabled with `hermes
+  plugins enable kennisbank`. It wires session start/recovery, prompt retrieval,
+  web presearch, compaction checkpoint and session end to the vault scripts.
+  A legacy `pre_llm_call` shell hook pointing at `kb-recall-hermes.py` is
+  removed (config backed up first) so retrieval is not injected twice.
 - Repair is a re-run of `bash setup.sh --agents hermes`; `doctor.sh` is
   read-only.
 
@@ -238,9 +246,11 @@ OMP (oh-my-pi, opt-in):
   outranks the rest, so it would hide the user's `~/.claude/CLAUDE.md` or
   `~/.codex/AGENTS.md`.
 - Skills are the shared `~/.agents/skills/` set, invoked as `/skill:<name>`.
-- KennisBank installs no OMP lifecycle hooks; OMP runs only TypeScript/JavaScript
-  extensions. Use `/skill:sessiestart` and `/skill:sessielog`; retrieval is an
-  MCP pull.
+- Lifecycle hooks run through the KennisBank OMP extension
+  `~/.omp/agent/hooks/pre/kennisbank.js` (installed by setup.sh) or the
+  marketplace plugin's `omp.extensions`: session start/recovery, prompt
+  retrieval, web presearch, compaction checkpoint and session end, all
+  fail-open and bounded. The extension calls the same vault Python scripts.
 - Repair is a re-run of `bash setup.sh --agents omp`; `doctor.sh` is read-only.
 
 ## Validation

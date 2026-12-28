@@ -1,6 +1,6 @@
 ---
 id: TASK-184
-title: Query prefix: eval uses it, production never does
+title: "Query prefix: eval uses it, production never does"
 status: Done
 assignee: []
 created_date: '2026-08-15 23:30'

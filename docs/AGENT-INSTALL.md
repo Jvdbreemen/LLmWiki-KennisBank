@@ -39,14 +39,14 @@ models unless `--skip-model-check` is passed (CI/offline only).
 
 ## Platform matrix
 
-| Capability | Claude Code | Codex CLI | Copilot CLI | OpenCode | OMP | Claude Cowork |
-|---|---|---|---|---|---|---|
-| Slash commands / skills | yes (`/sessielog`, …) | yes (`$sessielog` prompts + skills) | yes (personal skills) | yes | yes (`/skill:sessielog`, shared skills) | partial (skills/plugin, no hooks) |
-| Session start/exit coordinators | yes (hooks) | yes (hooks) | yes (hooks) | yes | no (`/skill:sessiestart`, `/skill:sessielog`) | no |
-| Prompt-time retrieval hook | yes | no (MCP pull) | no (MCP pull) | no (MCP pull) | no (MCP pull) | no (MCP pull) |
-| Explicit source/experience surface | namespaced commands | MCP + prompts/skills | MCP + skills | MCP + commands | MCP + skills | MCP when manually connected |
-| Local MCP server (`recall`, temporal tools) | not registered by setup | yes | yes | yes | yes | yes, via connector/plugin |
-| Install target | `--agents claude` | `--agents codex` | `--agents copilot` | `--agents opencode` | `--agents omp` | manual (see below) |
+| Capability | Claude Code | Codex CLI | Copilot CLI | OpenCode | OMP | Hermes | Claude Cowork |
+|---|---|---|---|---|---|---|---|
+| Slash commands / skills | yes (`/sessielog`, …) | yes (`$sessielog` prompts + skills) | yes (personal skills) | yes | yes (`/skill:sessielog`, shared skills) | yes (namespaced skills) | partial (skills/plugin, no hooks) |
+| Session start/exit coordinators | yes (hooks) | yes (hooks) | yes (hooks) | yes (plugin) | yes (extension) | yes (plugin) | no |
+| Prompt-time retrieval hook | yes | no (MCP pull) | no (MCP pull) | yes (plugin) | yes (extension) | yes (plugin) | no (MCP pull) |
+| Explicit source/experience surface | namespaced commands | MCP + prompts/skills | MCP + skills | MCP + commands | MCP + skills | MCP + skills | MCP when manually connected |
+| Local MCP server (`recall`, temporal tools) | not registered by setup | yes | yes | yes | yes | yes | yes, via connector/plugin |
+| Install target | `--agents claude` | `--agents codex` | `--agents copilot` | `--agents opencode` | `--agents omp` | `--agents hermes` | manual (see below) |
 
 ## Claude Code
 
@@ -118,8 +118,11 @@ KENNISBANK_VAULT="/absolute/path/to/vault" bash setup.sh --yes --agents copilot
 KENNISBANK_VAULT="/absolute/path/to/vault" bash setup.sh --yes --agents opencode
 ```
 
-Commands, skills, MCP config, `AGENTS.md` block, and the OpenCode plugin. The
-explicit commands are `/kennisbank-experience-recall` and
+Commands, skills, MCP config (updated in place whether the user has
+`opencode.json` or `opencode.jsonc`), `AGENTS.md` block, and the OpenCode
+lifecycle plugin (session start/recovery, prompt retrieval, web presearch,
+compaction checkpoint, session end, background maintenance). The explicit
+commands are `/kennisbank-experience-recall` and
 `/kennisbank-source-recall`.
 
 ## OMP (oh-my-pi)
@@ -134,8 +137,12 @@ KENNISBANK_VAULT="/absolute/path/to/vault" bash setup.sh --yes --agents omp
   never writes `~/.omp/agent/AGENTS.md`, because that file would hide every
   other user-level context file OMP loads.
 - Skills: the shared `~/.agents/skills/` set, invoked as `/skill:<name>`.
-- No lifecycle hooks. Start a new OMP session after install so it loads the MCP
-  server and the rule.
+- Lifecycle hooks: `~/.omp/agent/hooks/pre/kennisbank.js` (the same
+  `omp/extension.js` used by the marketplace plugin) runs session start,
+  recovery, prompt retrieval, web presearch, checkpoint and session end through
+  the vault scripts, fail-open and bounded.
+- Start a new OMP session after install so it loads the MCP server, the rule
+  and the extension.
 
 ## Claude Cowork
 

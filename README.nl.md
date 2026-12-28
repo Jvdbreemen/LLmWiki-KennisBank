@@ -909,14 +909,15 @@ In één idempotente run doet het setup-script:
 - installeert Claude Code-commando's/skills/hooks wanneer `claude` is geselecteerd
 - installeert Codex-commandskills, `/prompts:*`-compatibiliteitsaliassen,
   MCP-config en globale `AGENTS.md`; upgrades verwijderen oude KennisBank-hooks
-- installeert OpenCode-commando's, gedeelde skills, MCP-config, globale `AGENTS.md`, en een lokale plugin-hook wanneer `opencode` is geselecteerd
-- installeert Hermes MCP-registratie, gescopeede skills onder
-  `~/.hermes/skills/kennisbank/`, en een beheerd instructieblok in
-  `~/.hermes/SOUL.md`; lifecycle-hooks zijn opt-in en gedocumenteerd, niet
-  automatisch geïnstalleerd
-- installeert voor `omp` de MCP-registratie in `~/.omp/agent/mcp.json` en een
-  always-apply instructieregel in `~/.omp/agent/rules/kennisbank.md`; OMP leest
-  de gedeelde skills, en er worden geen lifecycle-hooks geïnstalleerd
+- installeert OpenCode-commando's, gedeelde skills, MCP-config (een bestaande `opencode.jsonc` wordt in place bijgewerkt), globale `AGENTS.md`, en de lifecycle-plugin `~/.config/opencode/plugins/kennisbank.js` wanneer `opencode` is geselecteerd
+- installeert Hermes MCP-registratie (non-interactief via `hermes config set`),
+  gescopeede skills onder `~/.hermes/skills/kennisbank/`, een beheerd
+  instructieblok in `~/.hermes/SOUL.md`, en de ingeschakelde native hook-plugin
+  `~/.hermes/plugins/kennisbank/`
+- installeert voor `omp` de MCP-registratie in `~/.omp/agent/mcp.json`, de
+  always-apply instructieregel in `~/.omp/agent/rules/kennisbank.md` en de
+  lifecycle-extensie in `~/.omp/agent/hooks/pre/kennisbank.js`; OMP leest de
+  gedeelde skills
 - installeert Copilot-commandskills, MCP-config, persoonlijke instructies en
   een aangepast agentprofiel; upgrades verwijderen oude KennisBank-hooks
 - vraagt om de LLM-backend in interactieve modus: standaard `ollama`, optioneel `openrouter` met model-slug en API-sleutel-omgevingsvariabele
@@ -947,13 +948,14 @@ Lees na installatie [POST-INSTALL.md](POST-INSTALL.md) voor de eerste-sessie-wal
 
 ### De hookset
 
-Claude Code, Codex en Copilot krijgen elk één SessionStart-coördinator en één
-exit-coördinator plus hun prompt/tool-hooks. De tabel noemt coordinator-children
-als jobs, niet als los geregistreerde handlers. OpenCode gebruikt MCP plus een
-globale plugin onder `~/.config/opencode/plugins/`. Hermes krijgt MCP,
-gescopeede skills en een beheerd `SOUL.md`-instructieblok; lifecycle-hooks zijn
-opt-in omdat Hermes expliciete toestemming per hook vereist. OMP krijgt MCP en
-een always-apply instructieregel, zonder hooks.
+Elke ondersteunde client krijgt dezelfde lifecycle-hooks via zijn eigen
+mechanisme: Claude Code, Codex en Copilot via command-hooks in hun config;
+OpenCode via de gegenereerde plugin `~/.config/opencode/plugins/kennisbank.js`;
+OMP via de extensie `~/.omp/agent/hooks/pre/kennisbank.js` (of `omp.extensions`
+van de marketplace-plugin); Hermes via de native plugin
+`$HERMES_HOME/plugins/kennisbank`. Elke adapter roept dezelfde Python-scripts in
+de kluis aan, fail-open en begrensd. Een oude `pre_llm_call`-shell-hook wordt na
+een backup gemigreerd zodat retrieval niet dubbel wordt geïnjecteerd.
 
 | Hook | Script | Wat het doet |
 |------|--------|--------------|
@@ -1162,8 +1164,11 @@ KB_LLM_ENDPOINT = "http://localhost:11434"
   `/kennisbank-experience-recall` en `/kennisbank-source-recall`
 - `~/.agents/skills/{autoresearch,kennisbank-upgrade,kennisbank-contribute,opruimen}/`
 - `~/.config/opencode/AGENTS.md` met het actieve kluispad
-- `~/.config/opencode/opencode.json` MCP-server `kennisbank`
-- `~/.config/opencode/plugins/kennisbank.js`, een fail-open lokale plugin voor sessie-onderhoudsevents
+- MCP-server `kennisbank` in de bestaande `~/.config/opencode/opencode.json` of
+  `opencode.jsonc`
+- `~/.config/opencode/plugins/kennisbank.js`, een fail-open lifecycle-plugin
+  (sessie-start/recovery, prompt-retrieval, presearch, checkpoint, sessie-einde,
+  achtergrondonderhoud)
 
 OpenCode leest globale commando's rechtstreeks uit `~/.config/opencode/commands/`, dus de commandonamen komen overeen met de Claude Code-namen. Retrieval moet de MCP-tool `recall` en de geïnstalleerde skills gebruiken; de plugin handelt achtergrondonderhoud af waar OpenCode overeenkomende events blootstelt.
 

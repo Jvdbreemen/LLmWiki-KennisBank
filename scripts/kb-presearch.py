@@ -94,6 +94,13 @@ def main(stdin_text: str | None = None) -> int:
     except Exception:
         return 0
 
+    try:
+        import _pause
+        if _pause.is_paused("retrieve"):
+            return 0
+    except Exception:
+        pass
+
     tool_name = data.get("tool_name", "")
     if tool_name not in _SEARCH_TOOLS:
         return 0

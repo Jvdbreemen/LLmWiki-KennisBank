@@ -1,6 +1,6 @@
 ---
 id: TASK-191
-title: Maintenance efficiency: the sweep recomputes what it just computed
+title: "Maintenance efficiency: the sweep recomputes what it just computed"
 status: Done
 assignee: []
 created_date: '2026-08-15 23:30'

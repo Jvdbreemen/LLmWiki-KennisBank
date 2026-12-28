@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "kennisbank": {
+      "command": "python",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/bin/kb-mcp"
+      ]
+    }
+  }
+}

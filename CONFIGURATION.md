@@ -23,7 +23,7 @@ via `--agents`.
   - all Python scripts through `scripts/_vaultpath.py` or a self-locating `<vault>/.claude/scripts/` fallback
   - Claude hooks through `~/.claude/settings.json`
   - Codex skills/MCP through `~/.agents/skills` and `~/.codex/config.toml`
-  - OpenCode MCP/plugin through `~/.config/opencode/opencode.json` and `~/.config/opencode/plugins/kennisbank.js`
+  - OpenCode MCP/plugin through `~/.config/opencode/opencode.json` (or the existing `opencode.jsonc`) and `~/.config/opencode/plugins/kennisbank.js`
   - Copilot skills/MCP through `~/.agents/skills` and `~/.copilot/mcp-config.json` (honors `COPILOT_HOME`)
 - **Effect**: root of the knowledge vault. Everything below this path.
 - **To change**: rerun setup with `KENNISBANK_VAULT=/new/path bash setup.sh --yes --agents ...`. Do not hand-edit generated agent configs unless you are repairing setup itself.
@@ -64,7 +64,9 @@ via `--agents`.
   - `claude`: installs `~/.claude/commands`, `~/.claude/skills`, and `~/.claude/settings.json` hooks.
   - `codex`: installs command skills, compatibility prompts, `AGENTS.md`, and
     MCP; removes only legacy KennisBank hooks.
-  - `opencode`: installs `~/.config/opencode/commands`, `~/.agents/skills`, `~/.config/opencode/AGENTS.md`, `~/.config/opencode/opencode.json` MCP, and `~/.config/opencode/plugins/kennisbank.js`.
+  - `opencode`: installs `~/.config/opencode/commands`, `~/.agents/skills`, `~/.config/opencode/AGENTS.md`, MCP in the existing `opencode.json`/`opencode.jsonc`, and the lifecycle plugin `~/.config/opencode/plugins/kennisbank.js`.
+  - `hermes`: installs the native plugin under `$HERMES_HOME/plugins/kennisbank`, enables it, registers MCP with `hermes config set`, copies namespaced skills and updates `SOUL.md`.
+  - `omp`: installs MCP, the always-apply rule, shared skills and the lifecycle extension at `~/.omp/agent/hooks/pre/kennisbank.js`.
   - `copilot`: installs command skills, the KennisBank MCP server, personal
     instructions, and a custom agent profile; removes only legacy KennisBank
     hooks (see section 14). Opt-in and cloud-backed.

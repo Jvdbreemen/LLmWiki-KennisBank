@@ -1,0 +1,18 @@
+{
+  "name": "rvdbreemen-kennisbank",
+  "description": "Marketplace hosting the kennisbank plugin: a local-first personal knowledge vault for Claude Code and OMP (oh-my-pi).",
+  "owner": {
+    "name": "Robert van den Breemen",
+    "url": "https://github.com/rvdbreemen"
+  },
+  "plugins": [
+    {
+      "name": "kennisbank",
+      "source": "./",
+      "version": "0.42.0",
+      "description": "Local-first KennisBank vault: MCP recall (recall, source_recall, experience_recall, temporal activity), session workflows and fail-open lifecycle hooks. setup.sh provisions the vault; this plugin is the Claude Code and OMP agent surface.",
+      "homepage": "https://github.com/rvdbreemen/LLmWiki-KennisBank",
+      "license": "MIT"
+    }
+  ]
+}
