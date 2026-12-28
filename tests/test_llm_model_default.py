@@ -7,7 +7,7 @@ retrieval silently stops answering (TASK-139). The model therefore is not a free
 choice per config writer -- it is one measured value.
 
 Everything that writes a model name is checked here: _llm.py's own default,
-_copilot.py's pinned env, the Codex TOML / opencode plugin / opencode JSON that
+_copilot.py's pinned env, the Codex TOML / opencode JSON that
 install-agent-envs.py generates, _activity.py's opt-in date fallback, and the two
 surfaces that decide what a FRESH install ends up with -- kennisbank-llm.example.json
 (setup.sh copies it to <vault>/.claude/kennisbank-llm.json, where its "model" beats
@@ -74,11 +74,13 @@ class ModelDefaultTest(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertIn(f'KB_LLM_MODEL = "{self.model}"', text)
 
-    def test_opencode_plugin_and_config_pin_it(self):
+    def test_opencode_hook_leaves_defaults_to_resolver_and_mcp_pins_model(self):
         plugin = self.tmp / "plugin" / "kennisbank.js"
         plugin.parent.mkdir(parents=True, exist_ok=True)
         written = self.m._write_opencode_plugin(plugin, self.vault)
-        self.assertIn(f'"{self.model}"', written.read_text(encoding="utf-8"))
+        text = written.read_text(encoding="utf-8")
+        for key in ("KB_LLM_PROVIDERS", "KB_LLM_MODEL", "KB_LLM_ENDPOINT"):
+            self.assertNotIn(f"{key}:", text)
 
         cfg = self.tmp / "opencode.json"
         self.m._ensure_opencode_config(cfg, self.vault, written)
